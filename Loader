@@ -25,7 +25,7 @@ local function isSuperseded()
 end
 
 -- Update REPO_BASE if you use a new repository name
-local REPO_BASE   = "https://raw.githubusercontent.com/sergohappwils/Toreto/refs/heads/main/"
+local REPO_BASE   = "https://raw.githubusercontent.com/sergohappwils/MastersToilet/refs/heads/main/"
 local LOADER_URL  = REPO_BASE .. "Loader"
 local LOBBY_URL   = REPO_BASE .. "Lobby"
 local INGAME_URL  = REPO_BASE .. "Ingame"
