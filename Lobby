@@ -7,7 +7,6 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local HttpService = game:GetService("HttpService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
 
 local LocalPlayer = Players.LocalPlayer
 while not LocalPlayer do
@@ -50,7 +49,7 @@ local Palette = {
     Locked = Color3.fromHex("#8D99AE"),
 }
 
--- Saved Config
+-- Config
 local CONFIG_DIR = "ToiletMasters_Lobby"
 local CONFIG_PATH = CONFIG_DIR .. "/config.json"
 
@@ -94,6 +93,22 @@ local MAP_ITEMS = {
     { Id = "london", Label = "London (Invasion Pad)" },
 }
 
+local FALLBACK_STANDARD_UNITS = {
+    "cameraman", "speakerman", "tv_man", "speakerman_car", "cameraman_scientist_gun",
+    "camera_van", "cameraman_large", "speakerman_large", "tv_man_large", "speaker_heli",
+    "cameraman_scientist", "camera_heli_attack", "cameraman_large_scientist", "cameraman_medic",
+    "cameraman_sergeant", "camera_dropship", "cameraman_titan", "speakerman_titan",
+    "tv_man_titan", "cameraman_orbital", "camera_mech", "cameraman_plunger", "cameraman_pdlt",
+    "camerawoman", "camera_heli_transport", "tv_man_large_1_1", "speakerman_dark",
+    "cameraman_titan_2", "speakerman_titan_2", "tv_man_titan_2", "cameraman_plunger_glitch",
+    "tv_man_dark", "tv_man_titan_upgraded",
+}
+
+local FALLBACK_RARITY_ORDER = {
+    "Basic", "Rare", "Epic", "Legendary", "Mythic",
+    "Exclusive", "Halloween", "Event", "Thanksgiving", "Godly",
+}
+
 local function saveConfig()
     pcall(function()
         if makefolder and isfolder and not isfolder(CONFIG_DIR) then
@@ -128,6 +143,53 @@ local function loadConfig()
 end
 loadConfig()
 
+-- Runtime State Container
+local S = {
+    LoadReady = false,
+    Shared = nil,
+    ConfigFolder = nil,
+    Banners = nil,
+    Units = nil,
+    Items = nil,
+    Rarities = nil,
+    Remotes = nil,
+    CachedPlayerData = nil,
+    BannerOverrides = {},
+
+    BannerId = "Standard",
+    MultiCount = 10,
+    CostItem = "Coins",
+
+    Use10xSummon = true,
+    Use1xSummon = true,
+    AutoSummonEnabled = false,
+    AutoSummonSeq = 0,
+    TotalSummoned = 0,
+    LastPullText = "-",
+    SummonBusy = false,
+    SummonBusySince = 0,
+    SummonTokens = 3,
+    SummonTokenTick = os.clock(),
+
+    SelectedCrateId = nil,
+    Use10xCrate = true,
+    Use1xCrate = true,
+    AutoOpenEnabled = false,
+    AutoOpenSeq = 0,
+    TotalOpened = 0,
+    CrateBusy = false,
+    CrateBusySince = 0,
+    CrateTokens = 2,
+    CrateTokenTick = os.clock(),
+
+    AutoSellChips = {},
+    AutoSellState = {},
+    CrateCards = {},
+    MapCheckboxes = {},
+    QueueSeq = 0,
+}
+
+-- Helpers
 local function addConnection(conn)
     if conn then
         table.insert(UI.Connections, conn)
@@ -163,49 +225,291 @@ local function formatNumber(n)
     return tostring(num):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
 end
 
--- Safe require without thread-identity switching
 local function safeRequire(mod)
     if not mod or not mod:IsA("ModuleScript") then
         return nil
     end
+
     local ok, res = pcall(require, mod)
     if ok and type(res) == "table" then
         return res
     end
+
+    local hasId = type(getthreadidentity) == "function" and type(setthreadidentity) == "function"
+    if hasId then
+        local okId, oldId = pcall(getthreadidentity)
+        pcall(setthreadidentity, 2)
+        ok, res = pcall(require, mod)
+        if okId and oldId ~= nil then
+            pcall(setthreadidentity, oldId)
+        end
+        if ok and type(res) == "table" then
+            return res
+        end
+    end
+
     return nil
 end
 
-local function attachScreenGui(gui)
-    if type(gethui) == "function" then
-        local ok, hui = pcall(gethui)
-        if ok and typeof(hui) == "Instance" then
-            local setOk = pcall(function()
-                gui.Parent = hui
+local function loadUnitsSafe(unitsFolder)
+    if not unitsFolder then
+        return nil
+    end
+    local modTbl = safeRequire(unitsFolder)
+    if modTbl then
+        return modTbl
+    end
+    local out = {}
+    for _, desc in ipairs(unitsFolder:GetDescendants()) do
+        if desc:IsA("ModuleScript") and string.sub(desc.Name, 1, 1) ~= "_" then
+            local data = safeRequire(desc)
+            if data then
+                out[desc.Name] = data
+            end
+        end
+    end
+    return next(out) and out or nil
+end
+
+local function attachToPlayerGui(gui)
+    local pg = LocalPlayer:WaitForChild("PlayerGui")
+    for _, old in ipairs(pg:GetChildren()) do
+        if old.Name == "SummonUI" then
+            pcall(function()
+                old:Destroy()
             end)
-            if setOk and gui.Parent == hui then
-                return
+        end
+    end
+    gui.Parent = pg
+end
+
+local function getRemote(name)
+    if not S.Remotes or not S.Remotes.Parent then
+        S.Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    end
+    return S.Remotes and S.Remotes:FindFirstChild(name) or nil
+end
+
+local function resolvePlayerData()
+    if S.CachedPlayerData then
+        return S.CachedPlayerData
+    end
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local client = ps and ps:FindFirstChild("Client")
+    local modules = client and client:FindFirstChild("Modules")
+    local pdMod = modules and modules:FindFirstChild("PlayerData")
+    if pdMod then
+        local mod = safeRequire(pdMod)
+        if mod and type(rawget(mod, "Data")) == "table" then
+            S.CachedPlayerData = rawget(mod, "Data")
+            return S.CachedPlayerData
+        end
+    end
+    return nil
+end
+
+local function fetchDataIfNeeded()
+    if resolvePlayerData() then
+        return S.CachedPlayerData
+    end
+    if LocalPlayer:GetAttribute("DataLoaded") then
+        local gd = getRemote("GetData")
+        if gd then
+            local ok, data = pcall(gd.InvokeServer, gd)
+            if ok and type(data) == "table" then
+                S.CachedPlayerData = data
+                return S.CachedPlayerData
+            end
+        end
+    end
+    return S.CachedPlayerData
+end
+
+local function syncBannerOverrides()
+    local raw = ReplicatedStorage:GetAttribute("BannerOverrides")
+    if type(raw) == "string" and raw ~= "" then
+        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(decoded) == "table" then
+            S.BannerOverrides = type(decoded.Banners) == "table" and decoded.Banners or {}
+            if S.Banners and type(S.Banners.setOverrides) == "function" then
+                pcall(S.Banners.setOverrides, decoded.Banners, decoded.Rev)
+            end
+        end
+    end
+end
+
+local function getCoins()
+    local attr = LocalPlayer:GetAttribute(S.CostItem)
+    if type(attr) == "number" then
+        return attr
+    end
+    local pd = resolvePlayerData()
+    if pd and type(pd.Items) == "table" and type(pd.Items[S.CostItem]) == "number" then
+        return pd.Items[S.CostItem]
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("SummonGui")
+    local sum = sg and sg:FindFirstChild("Summon")
+    local top = sum and sum:FindFirstChild("Topbar")
+    local coinsFrame = top and top:FindFirstChild("Coins")
+    local coinsText = coinsFrame and coinsFrame:FindFirstChild("CoinsText")
+    if coinsText and type(coinsText.Text) == "string" then
+        return tonumber((coinsText.Text:gsub(",", ""))) or 0
+    end
+    return 0
+end
+
+local function getFreeSummons()
+    return tonumber(LocalPlayer:GetAttribute("FreeSummons")) or 0
+end
+
+local function getItemCount(itemId)
+    local pd = resolvePlayerData()
+    if pd and type(pd.Items) == "table" then
+        return tonumber(pd.Items[itemId]) or 0
+    end
+    return 0
+end
+
+local function getPrice(amount)
+    if S.Banners and type(S.Banners.price) == "function" then
+        local ok, price = pcall(S.Banners.price, S.BannerId, amount)
+        if ok and type(price) == "number" then
+            return price
+        end
+    end
+    return amount == S.MultiCount and 900 or (100 * amount)
+end
+
+-- Exact pure-Luau fallback matching Banners.mod.108e899e.luau
+local function shuffledList(tbl, seed)
+    local out = table.clone(tbl)
+    local rng = Random.new(seed)
+    for i = #out, 2, -1 do
+        local j = rng:NextInteger(1, i)
+        out[i], out[j] = out[j], out[i]
+    end
+    return out
+end
+
+local function cycleOrderList(tbl, cycle, rIdx)
+    local n = #tbl
+    if n <= 2 then
+        return tbl
+    end
+    local cur = shuffledList(tbl, (cycle * 7919 + rIdx * 104729) % 2147483647)
+    local prev = shuffledList(tbl, ((cycle - 1) * 7919 + rIdx * 104729) % 2147483647)
+    if cur[1] == prev[n] then
+        cur[1], cur[2] = cur[2], cur[1]
+    end
+    return cur
+end
+
+local function computeBannerFallback()
+    local now = workspace:GetServerTimeNow()
+    if now <= 1000000000 then
+        now = os.time()
+    end
+    local rot = math.floor(now / 3600)
+
+    if not S.Units and S.ConfigFolder then
+        S.Units = loadUnitsSafe(S.ConfigFolder:FindFirstChild("Units"))
+    end
+    if not S.Units then
+        return rot, ""
+    end
+
+    local pool = {}
+    for _, unitId in ipairs(FALLBACK_STANDARD_UNITS) do
+        local u = S.Units[unitId]
+        if u and not (u.Hidden or u.Tradable) then
+            local rId = u.Rarity or "Basic"
+            pool[rId] = pool[rId] or {}
+            if not table.find(pool[rId], unitId) then
+                table.insert(pool[rId], unitId)
             end
         end
     end
 
-    local cgOk = pcall(function()
-        gui.Parent = CoreGui
-    end)
-    if cgOk and gui.Parent == CoreGui then
-        return
+    local rarityIds = {}
+    if S.Rarities and type(S.Rarities.List) == "table" then
+        for _, r in ipairs(S.Rarities.List) do
+            table.insert(rarityIds, r.Id)
+        end
+    else
+        rarityIds = FALLBACK_RARITY_ORDER
     end
 
-    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    local current = {}
+    for i, rId in ipairs(rarityIds) do
+        local list = pool[rId]
+        if list and #list > 0 and rId ~= "Rare" then
+            local count = #list
+            local order = cycleOrderList(list, math.floor(rot / count), i)
+            current[rId] = order[rot % count + 1]
+        end
+    end
+
+    local ovBanner = S.BannerOverrides and S.BannerOverrides[S.BannerId]
+    local ovRot = type(ovBanner) == "table" and ovBanner[tostring(rot)]
+    if type(ovRot) == "table" then
+        for rId, unitId in pairs(ovRot) do
+            if current[rId] and type(unitId) == "string" and pool[rId] and table.find(pool[rId], unitId) then
+                current[rId] = unitId
+            end
+        end
+    end
+
+    local parts = {}
+    for _, rId in ipairs(rarityIds) do
+        if current[rId] then
+            table.insert(parts, rId .. "=" .. current[rId])
+        end
+    end
+    return rot, table.concat(parts, ",")
+end
+
+local function getRotationAndKey()
+    if S.Banners and type(S.Banners.rotation) == "function" and type(S.Banners.key) == "function" then
+        local okR, rot = pcall(S.Banners.rotation, S.BannerId)
+        local okK, key = pcall(S.Banners.key, S.BannerId)
+        if okR and okK and type(rot) == "number" and type(key) == "string" and key ~= "" then
+            return rot, key
+        end
+    end
+    return computeBannerFallback()
+end
+
+local function canRunLobbyAction()
+    local serverType = ReplicatedStorage:GetAttribute("ServerType")
+    if serverType == "Game" or serverType == "Afk" then
+        return false, serverType
+    end
+    return true, serverType or "Lobby"
+end
+
+local function getRarityMeta(rarityId)
+    if S.Rarities and type(S.Rarities.get) == "function" then
+        local ok, info = pcall(S.Rarities.get, rarityId)
+        if ok and type(info) == "table" then
+            return info.Name or rarityId, (info.Colors and info.Colors[1]) or Palette.Accent2
+        end
+    end
+    return rarityId, Palette.Accent2
 end
 
 -- ============================================================================
--- UI SHELL (UPGRADED MATCHDAY STYLE)
+-- UI SHELL (PLAYERGUI - ZERO PLUGIN CAPABILITY ERRORS)
 -- ============================================================================
+local Refs = {}
+
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "SummonUI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-attachScreenGui(ScreenGui)
+ScreenGui.DisplayOrder = 50
+attachToPlayerGui(ScreenGui)
+Refs.ScreenGui = ScreenGui
 
 local MainFrame = Instance.new("Frame")
 MainFrame.Name = "MainFrame"
@@ -218,7 +522,6 @@ MainFrame.Parent = ScreenGui
 applyCorner(MainFrame, 12)
 applyStroke(MainFrame, Palette.Stroke, 2)
 
--- Top Bar
 local TopBar = Instance.new("Frame")
 TopBar.Name = "TopBar"
 TopBar.Size = UDim2.new(1, 0, 0, 44)
@@ -227,57 +530,58 @@ TopBar.BorderSizePixel = 0
 TopBar.Parent = MainFrame
 applyCorner(TopBar, 12)
 
-local TopBarCover = Instance.new("Frame")
-TopBarCover.Size = UDim2.new(1, 0, 0, 12)
-TopBarCover.Position = UDim2.new(0, 0, 1, -12)
-TopBarCover.BackgroundColor3 = Palette.Background2
-TopBarCover.BorderSizePixel = 0
-TopBarCover.Parent = TopBar
+do
+    local cover = Instance.new("Frame")
+    cover.Size = UDim2.new(1, 0, 0, 12)
+    cover.Position = UDim2.new(0, 0, 1, -12)
+    cover.BackgroundColor3 = Palette.Background2
+    cover.BorderSizePixel = 0
+    cover.Parent = TopBar
 
-local AccentLine = Instance.new("Frame")
-AccentLine.Size = UDim2.new(1, 0, 0, 2)
-AccentLine.Position = UDim2.new(0, 0, 1, -2)
-AccentLine.BackgroundColor3 = Palette.Panel
-AccentLine.BorderSizePixel = 0
-AccentLine.Parent = TopBar
+    local line = Instance.new("Frame")
+    line.Size = UDim2.new(1, 0, 0, 2)
+    line.Position = UDim2.new(0, 0, 1, -2)
+    line.BackgroundColor3 = Palette.Panel
+    line.BorderSizePixel = 0
+    line.Parent = TopBar
 
-local AccentGrad = Instance.new("UIGradient")
-AccentGrad.Color = ColorSequence.new(Palette.Accent, Palette.Accent2)
-AccentGrad.Parent = AccentLine
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new(Palette.Accent, Palette.Accent2)
+    grad.Parent = line
 
-local TitleLabel = Instance.new("TextLabel")
-TitleLabel.Name = "Title"
-TitleLabel.Size = UDim2.new(0, 140, 1, -2)
-TitleLabel.Position = UDim2.new(0, 16, 0, 0)
-TitleLabel.BackgroundTransparency = 1
-TitleLabel.Text = "LOBBY"
-TitleLabel.TextColor3 = Palette.TextLight
-TitleLabel.TextSize = 17
-TitleLabel.Font = Enum.Font.GothamBold
-TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
-TitleLabel.Parent = TopBar
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(0, 140, 1, -2)
+    title.Position = UDim2.new(0, 16, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "LOBBY"
+    title.TextColor3 = Palette.TextLight
+    title.TextSize = 17
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = TopBar
 
-local TopCoinsPill = Instance.new("Frame")
-TopCoinsPill.Size = UDim2.new(0, 150, 0, 26)
-TopCoinsPill.Position = UDim2.new(1, -276, 0.5, -13)
-TopCoinsPill.BackgroundColor3 = Palette.Background
-TopCoinsPill.Parent = TopBar
-applyCorner(TopCoinsPill, 6)
-applyStroke(TopCoinsPill, Palette.Stroke, 1.5)
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 150, 0, 26)
+    pill.Position = UDim2.new(1, -276, 0.5, -13)
+    pill.BackgroundColor3 = Palette.Background
+    pill.Parent = TopBar
+    applyCorner(pill, 6)
+    applyStroke(pill, Palette.Stroke, 1.5)
 
-local TopCoinsLabel = Instance.new("TextLabel")
-TopCoinsLabel.Size = UDim2.new(1, -10, 1, 0)
-TopCoinsLabel.Position = UDim2.new(0, 5, 0, 0)
-TopCoinsLabel.BackgroundTransparency = 1
-TopCoinsLabel.Text = "Coins: 0"
-TopCoinsLabel.TextColor3 = Palette.Panel2
-TopCoinsLabel.TextSize = 11
-TopCoinsLabel.Font = Enum.Font.GothamBold
-TopCoinsLabel.TextTruncate = Enum.TextTruncate.AtEnd
-TopCoinsLabel.Parent = TopCoinsPill
+    local pillLbl = Instance.new("TextLabel")
+    pillLbl.Size = UDim2.new(1, -10, 1, 0)
+    pillLbl.Position = UDim2.new(0, 5, 0, 0)
+    pillLbl.BackgroundTransparency = 1
+    pillLbl.Text = "Coins: 0"
+    pillLbl.TextColor3 = Palette.Panel2
+    pillLbl.TextSize = 11
+    pillLbl.Font = Enum.Font.GothamBold
+    pillLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    pillLbl.Parent = pill
+    Refs.TopCoinsLabel = pillLbl
+end
 
 local MinButton = Instance.new("TextButton")
-MinButton.Name = "MinButton"
 MinButton.Size = UDim2.new(0, 30, 0, 26)
 MinButton.Position = UDim2.new(1, -118, 0.5, -13)
 MinButton.BackgroundColor3 = Palette.Panel2
@@ -290,7 +594,6 @@ MinButton.Parent = TopBar
 applyCorner(MinButton, 6)
 
 local UnloadButton = Instance.new("TextButton")
-UnloadButton.Name = "UnloadButton"
 UnloadButton.Size = UDim2.new(0, 72, 0, 26)
 UnloadButton.Position = UDim2.new(1, -82, 0.5, -13)
 UnloadButton.BackgroundColor3 = Palette.Accent
@@ -302,56 +605,49 @@ UnloadButton.AutoButtonColor = false
 UnloadButton.Parent = TopBar
 applyCorner(UnloadButton, 6)
 
--- Window Dragging
-local dragging = false
-local dragInput, dragStart, startPos
-
-addConnection(TopBar.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = input.Position
-        startPos = MainFrame.Position
-
-        local changedConn
-        changedConn = input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
-                dragging = false
-                if changedConn then
-                    changedConn:Disconnect()
+do
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+    addConnection(TopBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = MainFrame.Position
+            local c
+            c = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if c then c:Disconnect() end
                 end
-            end
-        end)
-    end
-end))
+            end)
+        end
+    end))
+    addConnection(TopBar.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end))
+    addConnection(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            MainFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end))
 
-addConnection(TopBar.InputChanged:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-        dragInput = input
-    end
-end))
+    local minimized = false
+    addConnection(MinButton.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        MinButton.Text = minimized and "+" or "-"
+        tween(MainFrame, { Size = UDim2.new(0, 476, 0, minimized and 44 or 470) }, 0.16)
+    end))
+end
 
-addConnection(UserInputService.InputChanged:Connect(function(input)
-    if input == dragInput and dragging then
-        local delta = input.Position - dragStart
-        MainFrame.Position = UDim2.new(
-            startPos.X.Scale,
-            startPos.X.Offset + delta.X,
-            startPos.Y.Scale,
-            startPos.Y.Offset + delta.Y
-        )
-    end
-end))
-
-local minimized = false
-addConnection(MinButton.MouseButton1Click:Connect(function()
-    minimized = not minimized
-    MinButton.Text = minimized and "+" or "-"
-    tween(MainFrame, { Size = UDim2.new(0, 476, 0, minimized and 44 or 470) }, 0.16)
-end))
-
--- Tab Bar
+-- Tabs
 local TabBar = Instance.new("Frame")
-TabBar.Name = "TabBar"
 TabBar.Size = UDim2.new(1, -24, 0, 34)
 TabBar.Position = UDim2.new(0, 12, 0, 52)
 TabBar.BackgroundColor3 = Palette.Background2
@@ -359,15 +655,16 @@ TabBar.Parent = MainFrame
 applyCorner(TabBar, 8)
 applyStroke(TabBar, Palette.Stroke, 1.5)
 
-local TabPad = Instance.new("UIPadding")
-TabPad.PaddingTop = UDim.new(0, 4)
-TabPad.PaddingBottom = UDim.new(0, 4)
-TabPad.PaddingLeft = UDim.new(0, 4)
-TabPad.PaddingRight = UDim.new(0, 4)
-TabPad.Parent = TabBar
+do
+    local tp = Instance.new("UIPadding")
+    tp.PaddingTop = UDim.new(0, 4)
+    tp.PaddingBottom = UDim.new(0, 4)
+    tp.PaddingLeft = UDim.new(0, 4)
+    tp.PaddingRight = UDim.new(0, 4)
+    tp.Parent = TabBar
+end
 
 local ContentHolder = Instance.new("Frame")
-ContentHolder.Name = "ContentHolder"
 ContentHolder.Size = UDim2.new(1, -24, 1, -104)
 ContentHolder.Position = UDim2.new(0, 12, 0, 92)
 ContentHolder.BackgroundTransparency = 1
@@ -433,7 +730,7 @@ local function createTab(name, idx, totalTabs, scrollable)
     return page
 end
 
--- Reusable UI Factories
+-- Factories
 local function createActionButton(parent, name, text, size, pos, callback)
     local btn = Instance.new("TextButton")
     btn.Name = name
@@ -453,19 +750,15 @@ local function createActionButton(parent, name, text, size, pos, callback)
     addConnection(btn.MouseEnter:Connect(function()
         tween(btn, { BackgroundColor3 = Palette.Accent2 }, 0.12)
     end))
-
     addConnection(btn.MouseLeave:Connect(function()
         tween(btn, { BackgroundColor3 = Palette.Accent, TextColor3 = Palette.TextLight }, 0.12)
     end))
-
     addConnection(btn.MouseButton1Down:Connect(function()
         tween(btn, { BackgroundColor3 = Palette.Panel2, TextColor3 = Palette.TextDark }, 0.08)
     end))
-
     addConnection(btn.MouseButton1Up:Connect(function()
         tween(btn, { BackgroundColor3 = Palette.Accent2, TextColor3 = Palette.TextLight }, 0.1)
     end))
-
     addConnection(btn.MouseButton1Click:Connect(function()
         if callback then
             task.spawn(callback)
@@ -494,7 +787,6 @@ local function createCheckbox(parent, name, title, subtitle, defaultVal, size, p
     local rowStroke = applyStroke(row, state and Palette.Accent2 or Palette.Stroke, state and 1.8 or 1.5)
 
     local box = Instance.new("Frame")
-    box.Name = "Box"
     box.Size = UDim2.new(0, 20, 0, 20)
     box.Position = UDim2.new(0, 10, 0.5, -10)
     box.BackgroundColor3 = state and Palette.Accent2 or Palette.Panel2
@@ -503,7 +795,6 @@ local function createCheckbox(parent, name, title, subtitle, defaultVal, size, p
     applyStroke(box, Palette.Stroke, 1.5)
 
     local check = Instance.new("TextLabel")
-    check.Name = "Check"
     check.Size = UDim2.new(1, 0, 1, 0)
     check.BackgroundTransparency = 1
     check.Text = "✓"
@@ -550,11 +841,9 @@ local function createCheckbox(parent, name, title, subtitle, defaultVal, size, p
     addConnection(row.MouseEnter:Connect(function()
         tween(row, { BackgroundColor3 = Palette.Background }, 0.12)
     end))
-
     addConnection(row.MouseLeave:Connect(function()
         tween(row, { BackgroundColor3 = Palette.Background2 }, 0.12)
     end))
-
     addConnection(row.MouseButton1Click:Connect(function()
         state = not state
         updateVisuals()
@@ -565,14 +854,26 @@ local function createCheckbox(parent, name, title, subtitle, defaultVal, size, p
 
     return {
         Row = row,
-        Get = function()
-            return state
-        end,
+        Get = function() return state end,
         Set = function(val)
             state = val == true
             updateVisuals()
         end,
     }
+end
+
+local function createSectionHeader(parent, text, order)
+    local lbl = Instance.new("TextLabel")
+    lbl.LayoutOrder = order
+    lbl.Size = UDim2.new(1, 0, 0, 18)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = Palette.Panel2
+    lbl.TextSize = 11
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = parent
+    return lbl
 end
 
 local SummonPage = createTab("SUMMON", 1, 4, false)
@@ -582,255 +883,102 @@ local SettingsPage = createTab("SETTINGS", 4, 4, true)
 switchTab("SUMMON")
 
 -- ============================================================================
--- RUNTIME MODULES & DATA (INITIALIZED AFTER LOAD DELAY)
+-- TAB 1: SUMMON & AUTO-SELL SYNC
 -- ============================================================================
-local LoadReady = false
-local Shared = nil
-local ConfigFolder = nil
-local Banners = nil
-local Units = nil
-local Items = nil
-local Rarities = nil
-local Remotes = nil
+do
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.new(1, 0, 0, 104)
+    panel.BackgroundColor3 = Palette.Panel
+    panel.BorderSizePixel = 0
+    panel.Parent = SummonPage
+    applyCorner(panel, 8)
+    applyStroke(panel, Palette.Stroke, 2)
 
-local function getRemote(name)
-    if not Remotes or not Remotes.Parent then
-        Remotes = ReplicatedStorage:FindFirstChild("Remotes")
-    end
-    return Remotes and Remotes:FindFirstChild(name) or nil
+    local bTitle = Instance.new("TextLabel")
+    bTitle.Size = UDim2.new(0.58, -12, 0, 24)
+    bTitle.Position = UDim2.new(0, 12, 0, 6)
+    bTitle.BackgroundTransparency = 1
+    bTitle.Text = "STANDARD BANNER"
+    bTitle.TextColor3 = Palette.TextDark
+    bTitle.TextSize = 15
+    bTitle.Font = Enum.Font.GothamBold
+    bTitle.TextXAlignment = Enum.TextXAlignment.Left
+    bTitle.Parent = panel
+
+    local cLbl = Instance.new("TextLabel")
+    cLbl.Size = UDim2.new(0.42, -12, 0, 24)
+    cLbl.Position = UDim2.new(0.58, 0, 0, 6)
+    cLbl.BackgroundTransparency = 1
+    cLbl.Text = "Coins: 0"
+    cLbl.TextColor3 = Palette.Accent2
+    cLbl.TextSize = 14
+    cLbl.Font = Enum.Font.GothamBold
+    cLbl.TextXAlignment = Enum.TextXAlignment.Right
+    cLbl.Parent = panel
+    Refs.CoinsLabel = cLbl
+
+    local stLbl = Instance.new("TextLabel")
+    stLbl.Size = UDim2.new(1, -24, 0, 18)
+    stLbl.Position = UDim2.new(0, 12, 0, 32)
+    stLbl.BackgroundTransparency = 1
+    stLbl.Text = "Summoned: 0  |  Free: 0  |  Costs: 100 / 900"
+    stLbl.TextColor3 = Palette.TextDark
+    stLbl.TextSize = 12
+    stLbl.Font = Enum.Font.GothamMedium
+    stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.Parent = panel
+    Refs.SummonStatsLabel = stLbl
+
+    local lpLbl = Instance.new("TextLabel")
+    lpLbl.Size = UDim2.new(1, -24, 0, 18)
+    lpLbl.Position = UDim2.new(0, 12, 0, 50)
+    lpLbl.BackgroundTransparency = 1
+    lpLbl.Text = "Last Pull: -"
+    lpLbl.TextColor3 = Palette.TextDark
+    lpLbl.TextSize = 12
+    lpLbl.Font = Enum.Font.GothamMedium
+    lpLbl.TextXAlignment = Enum.TextXAlignment.Left
+    lpLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lpLbl.Parent = panel
+    Refs.LastPullLabel = lpLbl
+
+    local badge = Instance.new("Frame")
+    badge.Size = UDim2.new(1, -24, 0, 24)
+    badge.Position = UDim2.new(0, 12, 1, -30)
+    badge.BackgroundColor3 = Palette.Panel2
+    badge.Parent = panel
+    applyCorner(badge, 5)
+
+    local sTxt = Instance.new("TextLabel")
+    sTxt.Size = UDim2.new(1, -12, 1, 0)
+    sTxt.Position = UDim2.new(0, 6, 0, 0)
+    sTxt.BackgroundTransparency = 1
+    sTxt.Text = "STATUS: INITIALIZING..."
+    sTxt.TextColor3 = Palette.TextDark
+    sTxt.TextSize = 11
+    sTxt.Font = Enum.Font.GothamBold
+    sTxt.TextXAlignment = Enum.TextXAlignment.Left
+    sTxt.TextTruncate = Enum.TextTruncate.AtEnd
+    sTxt.Parent = badge
+    Refs.SummonStatusText = sTxt
 end
-
-local SummonRemote = nil
-local OpenCrateRemote = nil
-local SetAutoSellRemote = nil
-local GetDataRemote = nil
-local DataUpdateRemote = nil
-local RejoinOfferRemote = nil
-local RejoinMatchRemote = nil
-
-local CachedPlayerData = nil
-local BANNER_ID = "Standard"
-local MULTI_COUNT = 10
-local COST_ITEM = "Coins"
-
-local function resolvePlayerData()
-    if CachedPlayerData then
-        return CachedPlayerData
-    end
-    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
-    local client = ps and ps:FindFirstChild("Client")
-    local modules = client and client:FindFirstChild("Modules")
-    local pdMod = modules and modules:FindFirstChild("PlayerData")
-    if pdMod then
-        local mod = safeRequire(pdMod)
-        if mod and type(rawget(mod, "Data")) == "table" then
-            CachedPlayerData = rawget(mod, "Data")
-            return CachedPlayerData
-        end
-    end
-    return nil
-end
-
-local function fetchDataIfNeeded()
-    if resolvePlayerData() then
-        return CachedPlayerData
-    end
-    if LocalPlayer:GetAttribute("DataLoaded") then
-        local gd = GetDataRemote or getRemote("GetData")
-        if gd then
-            local ok, data = pcall(gd.InvokeServer, gd)
-            if ok and type(data) == "table" then
-                CachedPlayerData = data
-                return CachedPlayerData
-            end
-        end
-    end
-    return CachedPlayerData
-end
-
-local function syncBannerOverrides()
-    if not Banners or type(Banners.setOverrides) ~= "function" then
-        return
-    end
-    local raw = ReplicatedStorage:GetAttribute("BannerOverrides")
-    if type(raw) == "string" and raw ~= "" then
-        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
-        if ok and type(decoded) == "table" then
-            pcall(Banners.setOverrides, decoded.Banners, decoded.Rev)
-        end
-    end
-end
-
-local function getCoins()
-    local attr = LocalPlayer:GetAttribute(COST_ITEM)
-    if type(attr) == "number" then
-        return attr
-    end
-    local pd = resolvePlayerData()
-    if pd and type(pd.Items) == "table" and type(pd.Items[COST_ITEM]) == "number" then
-        return pd.Items[COST_ITEM]
-    end
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local sg = pg and pg:FindFirstChild("SummonGui")
-    local sum = sg and sg:FindFirstChild("Summon")
-    local top = sum and sum:FindFirstChild("Topbar")
-    local coinsFrame = top and top:FindFirstChild("Coins")
-    local coinsText = coinsFrame and coinsFrame:FindFirstChild("CoinsText")
-    if coinsText and type(coinsText.Text) == "string" then
-        return tonumber((coinsText.Text:gsub(",", ""))) or 0
-    end
-    return 0
-end
-
-local function getFreeSummons()
-    return tonumber(LocalPlayer:GetAttribute("FreeSummons")) or 0
-end
-
-local function getItemCount(itemId)
-    local pd = resolvePlayerData()
-    if pd and type(pd.Items) == "table" then
-        return tonumber(pd.Items[itemId]) or 0
-    end
-    return 0
-end
-
-local function getPrice(amount)
-    if Banners and type(Banners.price) == "function" then
-        local ok, price = pcall(Banners.price, BANNER_ID, amount)
-        if ok and type(price) == "number" then
-            return price
-        end
-    end
-    return amount == MULTI_COUNT and 900 or (100 * amount)
-end
-
-local function getRotationAndKey()
-    if Banners and type(Banners.rotation) == "function" and type(Banners.key) == "function" then
-        local okR, rot = pcall(Banners.rotation, BANNER_ID)
-        local okK, key = pcall(Banners.key, BANNER_ID)
-        if okR and okK and type(rot) == "number" and type(key) == "string" and key ~= "" then
-            return rot, key
-        end
-    end
-    local now = workspace:GetServerTimeNow()
-    if now <= 1000000000 then
-        now = os.time()
-    end
-    return math.floor(now / 3600), ""
-end
-
-local function canRunLobbyAction()
-    local serverType = ReplicatedStorage:GetAttribute("ServerType")
-    if serverType == "Game" or serverType == "Afk" then
-        return false, serverType
-    end
-    return true, serverType or "Lobby"
-end
-
--- ============================================================================
--- TAB 1: SUMMON & SYNCED AUTO-SELL
--- ============================================================================
-local SummonInfoPanel = Instance.new("Frame")
-SummonInfoPanel.Size = UDim2.new(1, 0, 0, 104)
-SummonInfoPanel.BackgroundColor3 = Palette.Panel
-SummonInfoPanel.BorderSizePixel = 0
-SummonInfoPanel.Parent = SummonPage
-applyCorner(SummonInfoPanel, 8)
-applyStroke(SummonInfoPanel, Palette.Stroke, 2)
-
-local BannerTitle = Instance.new("TextLabel")
-BannerTitle.Size = UDim2.new(0.58, -12, 0, 24)
-BannerTitle.Position = UDim2.new(0, 12, 0, 6)
-BannerTitle.BackgroundTransparency = 1
-BannerTitle.Text = "STANDARD BANNER"
-BannerTitle.TextColor3 = Palette.TextDark
-BannerTitle.TextSize = 15
-BannerTitle.Font = Enum.Font.GothamBold
-BannerTitle.TextXAlignment = Enum.TextXAlignment.Left
-BannerTitle.Parent = SummonInfoPanel
-
-local CoinsLabel = Instance.new("TextLabel")
-CoinsLabel.Size = UDim2.new(0.42, -12, 0, 24)
-CoinsLabel.Position = UDim2.new(0.58, 0, 0, 6)
-CoinsLabel.BackgroundTransparency = 1
-CoinsLabel.Text = "Coins: 0"
-CoinsLabel.TextColor3 = Palette.Accent2
-CoinsLabel.TextSize = 14
-CoinsLabel.Font = Enum.Font.GothamBold
-CoinsLabel.TextXAlignment = Enum.TextXAlignment.Right
-CoinsLabel.Parent = SummonInfoPanel
-
-local SummonStatsLabel = Instance.new("TextLabel")
-SummonStatsLabel.Size = UDim2.new(1, -24, 0, 18)
-SummonStatsLabel.Position = UDim2.new(0, 12, 0, 32)
-SummonStatsLabel.BackgroundTransparency = 1
-SummonStatsLabel.Text = "Summoned: 0  |  Free: 0  |  Costs: 100 / 900"
-SummonStatsLabel.TextColor3 = Palette.TextDark
-SummonStatsLabel.TextSize = 12
-SummonStatsLabel.Font = Enum.Font.GothamMedium
-SummonStatsLabel.TextXAlignment = Enum.TextXAlignment.Left
-SummonStatsLabel.Parent = SummonInfoPanel
-
-local LastPullLabel = Instance.new("TextLabel")
-LastPullLabel.Size = UDim2.new(1, -24, 0, 18)
-LastPullLabel.Position = UDim2.new(0, 12, 0, 50)
-LastPullLabel.BackgroundTransparency = 1
-LastPullLabel.Text = "Last Pull: -"
-LastPullLabel.TextColor3 = Palette.TextDark
-LastPullLabel.TextSize = 12
-LastPullLabel.Font = Enum.Font.GothamMedium
-LastPullLabel.TextXAlignment = Enum.TextXAlignment.Left
-LastPullLabel.TextTruncate = Enum.TextTruncate.AtEnd
-LastPullLabel.Parent = SummonInfoPanel
-
-local SummonStatusBadge = Instance.new("Frame")
-SummonStatusBadge.Size = UDim2.new(1, -24, 0, 24)
-SummonStatusBadge.Position = UDim2.new(0, 12, 1, -30)
-SummonStatusBadge.BackgroundColor3 = Palette.Panel2
-SummonStatusBadge.Parent = SummonInfoPanel
-applyCorner(SummonStatusBadge, 5)
-
-local SummonStatusText = Instance.new("TextLabel")
-SummonStatusText.Size = UDim2.new(1, -12, 1, 0)
-SummonStatusText.Position = UDim2.new(0, 6, 0, 0)
-SummonStatusText.BackgroundTransparency = 1
-SummonStatusText.Text = "STATUS: INITIALIZING..."
-SummonStatusText.TextColor3 = Palette.TextDark
-SummonStatusText.TextSize = 11
-SummonStatusText.Font = Enum.Font.GothamBold
-SummonStatusText.TextXAlignment = Enum.TextXAlignment.Left
-SummonStatusText.TextTruncate = Enum.TextTruncate.AtEnd
-SummonStatusText.Parent = SummonStatusBadge
-
--- Summon State
-local use10x = true
-local use1x = true
-local autoSummonEnabled = false
-local totalSummoned = 0
-local lastPullText = "-"
-local isSummonBusy = false
-
-local SUMMON_RATE = 2.85
-local SUMMON_BURST = 3
-local summonTokens = SUMMON_BURST
-local lastSummonTokenTick = os.clock()
 
 local function updateSummonDisplay()
     local coins = getCoins()
     local freeCount = getFreeSummons()
     local p1 = getPrice(1)
-    local p10 = getPrice(MULTI_COUNT)
+    local p10 = getPrice(S.MultiCount)
     local cStr = formatNumber(coins)
-    CoinsLabel.Text = "Coins: " .. cStr
-    TopCoinsLabel.Text = "Coins: " .. cStr
-    SummonStatsLabel.Text = string.format(
+    Refs.CoinsLabel.Text = "Coins: " .. cStr
+    Refs.TopCoinsLabel.Text = "Coins: " .. cStr
+    Refs.SummonStatsLabel.Text = string.format(
         "Summoned: %s  |  Free: %d  |  Costs: %s / %s",
-        formatNumber(totalSummoned),
+        formatNumber(S.TotalSummoned),
         freeCount,
         formatNumber(p1),
         formatNumber(p10)
     )
-    LastPullLabel.Text = "Last Pull: " .. lastPullText
+    Refs.LastPullLabel.Text = "Last Pull: " .. S.LastPullText
 end
 
 local function formatPullResult(results)
@@ -841,7 +989,7 @@ local function formatPullResult(results)
     if type(lastItem) ~= "table" or not lastItem.Unit then
         return string.format("x%d units", #results)
     end
-    local unitName = (Units and Units[lastItem.Unit] and Units[lastItem.Unit].Name) or tostring(lastItem.Unit)
+    local unitName = (S.Units and S.Units[lastItem.Unit] and S.Units[lastItem.Unit].Name) or tostring(lastItem.Unit)
     local prefix = lastItem.Shiny and "Shiny " or ""
     local suffix = lastItem.Sold and " (Sold)" or ""
     return string.format("%s%s%s (x%d)", prefix, unitName, suffix, #results)
@@ -849,20 +997,20 @@ end
 
 local function waitSummonToken()
     local now = os.clock()
-    summonTokens = math.min(SUMMON_BURST, summonTokens + (now - lastSummonTokenTick) * SUMMON_RATE)
-    lastSummonTokenTick = now
+    S.SummonTokens = math.min(3, S.SummonTokens + (now - S.SummonTokenTick) * 2.85)
+    S.SummonTokenTick = now
 
-    if summonTokens < 1 then
-        task.wait((1 - summonTokens) / SUMMON_RATE)
+    if S.SummonTokens < 1 then
+        task.wait((1 - S.SummonTokens) / 2.85)
         if not UI.Running then
             return false
         end
         now = os.clock()
-        summonTokens = math.min(SUMMON_BURST, summonTokens + (now - lastSummonTokenTick) * SUMMON_RATE)
-        lastSummonTokenTick = now
+        S.SummonTokens = math.min(3, S.SummonTokens + (now - S.SummonTokenTick) * 2.85)
+        S.SummonTokenTick = now
     end
 
-    summonTokens = summonTokens - 1
+    S.SummonTokens = S.SummonTokens - 1
     return true
 end
 
@@ -870,38 +1018,33 @@ local function performSummon(count)
     if not UI.Running then
         return false, "Stopped"
     end
-    if not LoadReady then
-        SummonStatusText.Text = "STATUS: WAITING LOAD DELAY..."
+    if not S.LoadReady then
+        Refs.SummonStatusText.Text = "STATUS: WAITING LOAD DELAY..."
         return false, "Loading"
     end
 
     local allowed, serverType = canRunLobbyAction()
     if not allowed then
-        SummonStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
+        Refs.SummonStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
         return false, "Lobby only"
     end
 
     if not LocalPlayer:GetAttribute("DataLoaded") then
-        SummonStatusText.Text = "STATUS: WAITING FOR DATA"
+        Refs.SummonStatusText.Text = "STATUS: WAITING FOR DATA"
         return false, "Data loading"
     end
 
-    if not Banners then
-        Banners = ConfigFolder and safeRequire(ConfigFolder:FindFirstChild("Banners"))
-        if Banners then
+    if not S.Banners and S.ConfigFolder then
+        S.Banners = safeRequire(S.ConfigFolder:FindFirstChild("Banners"))
+        if S.Banners then
             syncBannerOverrides()
-        else
-            SummonStatusText.Text = "STATUS: BANNER CONFIG UNAVAILABLE"
-            return false, "Banner config unavailable"
         end
     end
 
-    if not SummonRemote or not SummonRemote.Parent then
-        SummonRemote = getRemote("Summon")
-        if not SummonRemote then
-            SummonStatusText.Text = "STATUS: SUMMON REMOTE MISSING"
-            return false, "Remote missing"
-        end
+    local rem = getRemote("Summon")
+    if not rem then
+        Refs.SummonStatusText.Text = "STATUS: SUMMON REMOTE MISSING"
+        return false, "Remote missing"
     end
 
     if not waitSummonToken() then
@@ -911,35 +1054,48 @@ local function performSummon(count)
     syncBannerOverrides()
     local rot, key = getRotationAndKey()
     if key == "" then
-        SummonStatusText.Text = "STATUS: BANNER KEY EMPTY"
-        return false, "Banner key empty"
+        Refs.SummonStatusText.Text = "STATUS: BANNER KEY UNAVAILABLE"
+        return false, "Banner key unavailable"
     end
 
-    SummonStatusText.Text = string.format("STATUS: SUMMONING x%d...", count)
+    Refs.SummonStatusText.Text = string.format("STATUS: SUMMONING x%d...", count)
 
-    local invokeOk, serverOk, payload = pcall(SummonRemote.InvokeServer, SummonRemote, BANNER_ID, count, rot, key)
+    local invokeOk, serverOk, payload = pcall(rem.InvokeServer, rem, S.BannerId, count, rot, key)
     if not invokeOk then
         local errMsg = tostring(serverOk or "Invoke error")
-        SummonStatusText.Text = "RETRYING: " .. errMsg
+        Refs.SummonStatusText.Text = "RETRYING: " .. errMsg
         return false, errMsg
     end
 
     if not serverOk then
         local errMsg = (type(payload) == "string" and payload ~= "") and payload or "Summon failed"
         if errMsg == "Too many requests" or errMsg == "Server is busy" then
-            summonTokens = 0
-            lastSummonTokenTick = os.clock()
+            S.SummonTokens = 0
+            S.SummonTokenTick = os.clock()
         end
-        SummonStatusText.Text = "RETRYING: " .. errMsg
+        Refs.SummonStatusText.Text = "RETRYING: " .. errMsg
         return false, errMsg
     end
 
     local pulledCount = (type(payload) == "table" and #payload > 0) and #payload or count
-    totalSummoned = totalSummoned + pulledCount
-    lastPullText = formatPullResult(payload)
+    S.TotalSummoned = S.TotalSummoned + pulledCount
+    S.LastPullText = formatPullResult(payload)
     updateSummonDisplay()
-    SummonStatusText.Text = string.format("STATUS: SUMMONED x%d", pulledCount)
+    Refs.SummonStatusText.Text = string.format("STATUS: SUMMONED x%d", pulledCount)
     return true, payload
+end
+
+local function triggerManualSummon(count)
+    if S.SummonBusy and (os.clock() - S.SummonBusySince) < 5 then
+        return
+    end
+    S.SummonBusy = true
+    S.SummonBusySince = os.clock()
+    local ok, err = pcall(performSummon, count)
+    if not ok then
+        Refs.SummonStatusText.Text = "ERROR: " .. tostring(err)
+    end
+    S.SummonBusy = false
 end
 
 createActionButton(
@@ -949,10 +1105,7 @@ createActionButton(
     UDim2.new(0.485, 0, 0, 40),
     UDim2.new(0, 0, 0, 112),
     function()
-        if isSummonBusy then return end
-        isSummonBusy = true
-        pcall(performSummon, 1)
-        isSummonBusy = false
+        triggerManualSummon(1)
     end
 )
 
@@ -963,10 +1116,7 @@ createActionButton(
     UDim2.new(0.485, 0, 0, 40),
     UDim2.new(0.515, 0, 0, 112),
     function()
-        if isSummonBusy then return end
-        isSummonBusy = true
-        pcall(performSummon, MULTI_COUNT)
-        isSummonBusy = false
+        triggerManualSummon(S.MultiCount)
     end
 )
 
@@ -980,7 +1130,7 @@ createCheckbox(
     UDim2.new(0, 0, 0, 160),
     nil,
     function(val)
-        use10x = val
+        S.Use10xSummon = val
     end
 )
 
@@ -994,7 +1144,7 @@ createCheckbox(
     UDim2.new(0.515, 0, 0, 160),
     nil,
     function(val)
-        use1x = val
+        S.Use1xSummon = val
     end
 )
 
@@ -1013,116 +1163,139 @@ AutoSummonBtn.Parent = SummonPage
 applyCorner(AutoSummonBtn, 8)
 applyStroke(AutoSummonBtn, Palette.Stroke, 2)
 
+local function runAutoSummonWorker(mySeq)
+    while UI.Running and S.AutoSummonEnabled and S.AutoSummonSeq == mySeq do
+        if not S.LoadReady then
+            task.wait(0.15)
+        else
+            local loopOk, loopErr = pcall(function()
+                updateSummonDisplay()
+
+                local allowed, serverType = canRunLobbyAction()
+                if not allowed then
+                    Refs.SummonStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
+                    task.wait(0.5)
+                    return
+                end
+
+                if not LocalPlayer:GetAttribute("DataLoaded") then
+                    Refs.SummonStatusText.Text = "STATUS: WAITING FOR DATA"
+                    task.wait(0.25)
+                    return
+                end
+
+                if not S.Use10xSummon and not S.Use1xSummon then
+                    Refs.SummonStatusText.Text = "STATUS: CHECK 10X OR 1X"
+                    task.wait(0.2)
+                    return
+                end
+
+                local coins = getCoins()
+                local freeCount = getFreeSummons()
+                local price10 = getPrice(S.MultiCount)
+                local price1 = getPrice(1)
+
+                local chosenCount = nil
+                if S.Use10xSummon and coins >= price10 then
+                    chosenCount = S.MultiCount
+                elseif S.Use1xSummon and (freeCount > 0 or coins >= price1) then
+                    chosenCount = 1
+                end
+
+                if not chosenCount then
+                    Refs.SummonStatusText.Text = string.format("STATUS: WAITING COINS (%s)", formatNumber(coins))
+                    task.wait(0.2)
+                    return
+                end
+
+                if S.SummonBusy and (os.clock() - S.SummonBusySince) < 5 then
+                    task.wait(0.05)
+                    return
+                end
+
+                S.SummonBusy = true
+                S.SummonBusySince = os.clock()
+                local success, errMsg = performSummon(chosenCount)
+                S.SummonBusy = false
+
+                if success then
+                    task.wait(0.05)
+                else
+                    if errMsg == "Too many requests" or errMsg == "Server is busy" then
+                        task.wait(0.4)
+                    else
+                        task.wait(0.25)
+                    end
+                end
+            end)
+
+            if not loopOk then
+                S.SummonBusy = false
+                pcall(function()
+                    Refs.SummonStatusText.Text = "RECOVERED: " .. tostring(loopErr)
+                end)
+                task.wait(0.3)
+            end
+        end
+    end
+end
+
 local function setAutoSummon(val)
-    autoSummonEnabled = val == true
-    if autoSummonEnabled then
+    S.AutoSummonEnabled = val == true
+    S.AutoSummonSeq = S.AutoSummonSeq + 1
+    local mySeq = S.AutoSummonSeq
+
+    if S.AutoSummonEnabled then
         AutoSummonBtn.Text = "AUTO SUMMON: ON"
         tween(AutoSummonBtn, { BackgroundColor3 = Palette.Accent2, TextColor3 = Palette.TextLight }, 0.14)
-        if LoadReady then
-            SummonStatusText.Text = "STATUS: AUTO SUMMONING"
+        if S.LoadReady then
+            Refs.SummonStatusText.Text = "STATUS: CHECKING COINS..."
         end
+        task.spawn(runAutoSummonWorker, mySeq)
     else
         AutoSummonBtn.Text = "AUTO SUMMON: OFF"
         tween(AutoSummonBtn, { BackgroundColor3 = Palette.Panel2, TextColor3 = Palette.TextDark }, 0.14)
-        if LoadReady then
-            SummonStatusText.Text = "STATUS: STOPPED"
+        if S.LoadReady then
+            Refs.SummonStatusText.Text = "STATUS: STOPPED"
         end
     end
 end
 
 addConnection(AutoSummonBtn.MouseButton1Click:Connect(function()
-    setAutoSummon(not autoSummonEnabled)
+    setAutoSummon(not S.AutoSummonEnabled)
 end))
 
 -- Synced Auto-Sell Section (Summons Only)
-local AutoSellTitle = Instance.new("TextLabel")
-AutoSellTitle.Size = UDim2.new(1, 0, 0, 16)
-AutoSellTitle.Position = UDim2.new(0, 0, 0, 262)
-AutoSellTitle.BackgroundTransparency = 1
-AutoSellTitle.Text = "AUTO SELL (SUMMON SYNC)"
-AutoSellTitle.TextColor3 = Palette.Panel2
-AutoSellTitle.TextSize = 11
-AutoSellTitle.Font = Enum.Font.GothamBold
-AutoSellTitle.TextXAlignment = Enum.TextXAlignment.Left
-AutoSellTitle.Parent = SummonPage
+do
+    local asTitle = Instance.new("TextLabel")
+    asTitle.Size = UDim2.new(1, 0, 0, 16)
+    asTitle.Position = UDim2.new(0, 0, 0, 262)
+    asTitle.BackgroundTransparency = 1
+    asTitle.Text = "AUTO SELL (SUMMON SYNC)"
+    asTitle.TextColor3 = Palette.Panel2
+    asTitle.TextSize = 11
+    asTitle.Font = Enum.Font.GothamBold
+    asTitle.TextXAlignment = Enum.TextXAlignment.Left
+    asTitle.Parent = SummonPage
 
-local AutoSellGridFrame = Instance.new("Frame")
-AutoSellGridFrame.Name = "AutoSellGrid"
-AutoSellGridFrame.Size = UDim2.new(1, 0, 0, 74)
-AutoSellGridFrame.Position = UDim2.new(0, 0, 0, 280)
-AutoSellGridFrame.BackgroundTransparency = 1
-AutoSellGridFrame.Parent = SummonPage
+    local asGrid = Instance.new("Frame")
+    asGrid.Size = UDim2.new(1, 0, 0, 74)
+    asGrid.Position = UDim2.new(0, 0, 0, 280)
+    asGrid.BackgroundTransparency = 1
+    asGrid.Parent = SummonPage
 
-local AutoSellLayout = Instance.new("UIGridLayout")
-AutoSellLayout.CellSize = UDim2.new(0.32, 0, 0, 34)
-AutoSellLayout.CellPadding = UDim2.new(0.02, 0, 0, 6)
-AutoSellLayout.SortOrder = Enum.SortOrder.LayoutOrder
-AutoSellLayout.Parent = AutoSellGridFrame
+    local asLayout = Instance.new("UIGridLayout")
+    asLayout.CellSize = UDim2.new(0.32, 0, 0, 34)
+    asLayout.CellPadding = UDim2.new(0.02, 0, 0, 6)
+    asLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    asLayout.Parent = asGrid
 
-local AutoSellChips = {}
-local AutoSellState = {}
-
-local function getBannerAutoSellRarities()
-    local list = {}
-    local seen = {}
-
-    local pg = LocalPlayer:FindFirstChild("PlayerGui")
-    local sg = pg and pg:FindFirstChild("SummonGui")
-    local sum = sg and sg:FindFirstChild("Summon")
-    local asFrame = sum and sum:FindFirstChild("AutoSell")
-    if asFrame then
-        for _, child in ipairs(asFrame:GetChildren()) do
-            if child:IsA("GuiButton") then
-                local rId = child:GetAttribute("AutoSell")
-                if type(rId) == "string" and rId ~= "" and not seen[rId] then
-                    seen[rId] = true
-                    table.insert(list, rId)
-                end
-            end
-        end
-    end
-
-    if #list == 0 then
-        local chances = Banners and Banners.List and Banners.List[BANNER_ID] and Banners.List[BANNER_ID].Chances
-        if type(chances) == "table" then
-            for rId in pairs(chances) do
-                if not seen[rId] then
-                    seen[rId] = true
-                    table.insert(list, rId)
-                end
-            end
-        end
-    end
-
-    if #list == 0 then
-        list = { "Basic", "Rare", "Epic", "Legendary", "Mythic", "Godly" }
-    end
-
-    table.sort(list, function(a, b)
-        local oa = (Rarities and type(Rarities.order) == "function" and Rarities.order(a)) or 999
-        local ob = (Rarities and type(Rarities.order) == "function" and Rarities.order(b)) or 999
-        if oa == ob then
-            return a < b
-        end
-        return oa < ob
-    end)
-
-    return list
-end
-
-local function getRarityMeta(rarityId)
-    if Rarities and type(Rarities.get) == "function" then
-        local ok, info = pcall(Rarities.get, rarityId)
-        if ok and type(info) == "table" then
-            return info.Name or rarityId, (info.Colors and info.Colors[1]) or Palette.Accent2
-        end
-    end
-    return rarityId, Palette.Accent2
+    Refs.AutoSellGrid = asGrid
 end
 
 local function paintAutoSellChip(rarityId, enabled)
-    AutoSellState[rarityId] = enabled == true
-    local chip = AutoSellChips[rarityId]
+    S.AutoSellState[rarityId] = enabled == true
+    local chip = S.AutoSellChips[rarityId]
     if not chip then
         return
     end
@@ -1168,21 +1341,66 @@ end
 
 local function refreshAutoSellChips()
     local map = readInGameAutoSellState()
-    for rId in pairs(AutoSellChips) do
+    for rId in pairs(S.AutoSellChips) do
         paintAutoSellChip(rId, map[rId] == true)
     end
 end
 
+local function getBannerAutoSellRarities()
+    local list = {}
+    local seen = {}
+
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local sg = pg and pg:FindFirstChild("SummonGui")
+    local sum = sg and sg:FindFirstChild("Summon")
+    local asFrame = sum and sum:FindFirstChild("AutoSell")
+    if asFrame then
+        for _, child in ipairs(asFrame:GetChildren()) do
+            if child:IsA("GuiButton") then
+                local rId = child:GetAttribute("AutoSell")
+                if type(rId) == "string" and rId ~= "" and not seen[rId] then
+                    seen[rId] = true
+                    table.insert(list, rId)
+                end
+            end
+        end
+    end
+
+    if #list == 0 then
+        local chances = S.Banners and S.Banners.List and S.Banners.List[S.BannerId] and S.Banners.List[S.BannerId].Chances
+        if type(chances) == "table" then
+            for rId in pairs(chances) do
+                if not seen[rId] then
+                    seen[rId] = true
+                    table.insert(list, rId)
+                end
+            end
+        end
+    end
+
+    if #list == 0 then
+        list = { "Basic", "Rare", "Epic", "Legendary", "Mythic" }
+    end
+
+    table.sort(list, function(a, b)
+        local oa = (S.Rarities and type(S.Rarities.order) == "function" and S.Rarities.order(a)) or 999
+        local ob = (S.Rarities and type(S.Rarities.order) == "function" and S.Rarities.order(b)) or 999
+        if oa == ob then return a < b end
+        return oa < ob
+    end)
+
+    return list
+end
+
 local function buildAutoSellUI()
-    for _, child in ipairs(AutoSellGridFrame:GetChildren()) do
+    for _, child in ipairs(Refs.AutoSellGrid:GetChildren()) do
         if child:IsA("GuiObject") then
             child:Destroy()
         end
     end
-    table.clear(AutoSellChips)
+    table.clear(S.AutoSellChips)
 
-    local rarities = getBannerAutoSellRarities()
-    for idx, rId in ipairs(rarities) do
+    for idx, rId in ipairs(getBannerAutoSellRarities()) do
         local rName, rCol = getRarityMeta(rId)
 
         local btn = Instance.new("TextButton")
@@ -1192,7 +1410,7 @@ local function buildAutoSellUI()
         btn.Text = ""
         btn.AutoButtonColor = false
         btn.Active = true
-        btn.Parent = AutoSellGridFrame
+        btn.Parent = Refs.AutoSellGrid
         applyCorner(btn, 7)
         applyStroke(btn, Palette.Stroke, 1.5)
 
@@ -1226,7 +1444,7 @@ local function buildAutoSellUI()
         lbl.TextTruncate = Enum.TextTruncate.AtEnd
         lbl.Parent = btn
 
-        AutoSellChips[rId] = {
+        S.AutoSellChips[rId] = {
             Button = btn,
             Box = box,
             Check = check,
@@ -1234,15 +1452,13 @@ local function buildAutoSellUI()
         }
 
         addConnection(btn.MouseButton1Click:Connect(function()
-            local newState = not (AutoSellState[rId] == true)
+            local newState = not (S.AutoSellState[rId] == true)
             paintAutoSellChip(rId, newState)
 
-            if not SetAutoSellRemote or not SetAutoSellRemote.Parent then
-                SetAutoSellRemote = getRemote("SetAutoSell")
-            end
-            if SetAutoSellRemote then
+            local rem = getRemote("SetAutoSell")
+            if rem then
                 task.spawn(function()
-                    local okInvoke, serverOk = pcall(SetAutoSellRemote.InvokeServer, SetAutoSellRemote, rId, newState)
+                    local okInvoke, serverOk = pcall(rem.InvokeServer, rem, rId, newState)
                     if okInvoke and serverOk then
                         local pd = resolvePlayerData()
                         if pd then
@@ -1263,114 +1479,105 @@ end
 -- ============================================================================
 -- TAB 2: INVENTORY (CRATES & AUTO-OPEN 10X / 1X)
 -- ============================================================================
-local CrateInfoPanel = Instance.new("Frame")
-CrateInfoPanel.Size = UDim2.new(1, 0, 0, 76)
-CrateInfoPanel.BackgroundColor3 = Palette.Panel
-CrateInfoPanel.BorderSizePixel = 0
-CrateInfoPanel.Parent = InventoryPage
-applyCorner(CrateInfoPanel, 8)
-applyStroke(CrateInfoPanel, Palette.Stroke, 2)
+do
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.new(1, 0, 0, 76)
+    panel.BackgroundColor3 = Palette.Panel
+    panel.BorderSizePixel = 0
+    panel.Parent = InventoryPage
+    applyCorner(panel, 8)
+    applyStroke(panel, Palette.Stroke, 2)
 
-local CrateHeaderTitle = Instance.new("TextLabel")
-CrateHeaderTitle.Size = UDim2.new(0.42, -12, 0, 22)
-CrateHeaderTitle.Position = UDim2.new(0, 12, 0, 6)
-CrateHeaderTitle.BackgroundTransparency = 1
-CrateHeaderTitle.Text = "CRATES"
-CrateHeaderTitle.TextColor3 = Palette.TextDark
-CrateHeaderTitle.TextSize = 15
-CrateHeaderTitle.Font = Enum.Font.GothamBold
-CrateHeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
-CrateHeaderTitle.Parent = CrateInfoPanel
+    local hTitle = Instance.new("TextLabel")
+    hTitle.Size = UDim2.new(0.42, -12, 0, 22)
+    hTitle.Position = UDim2.new(0, 12, 0, 6)
+    hTitle.BackgroundTransparency = 1
+    hTitle.Text = "CRATES"
+    hTitle.TextColor3 = Palette.TextDark
+    hTitle.TextSize = 15
+    hTitle.Font = Enum.Font.GothamBold
+    hTitle.TextXAlignment = Enum.TextXAlignment.Left
+    hTitle.Parent = panel
 
-local SelectedCrateLabel = Instance.new("TextLabel")
-SelectedCrateLabel.Size = UDim2.new(0.58, -12, 0, 22)
-SelectedCrateLabel.Position = UDim2.new(0.42, 0, 0, 6)
-SelectedCrateLabel.BackgroundTransparency = 1
-SelectedCrateLabel.Text = "Selected: None"
-SelectedCrateLabel.TextColor3 = Palette.Accent2
-SelectedCrateLabel.TextSize = 12
-SelectedCrateLabel.Font = Enum.Font.GothamBold
-SelectedCrateLabel.TextXAlignment = Enum.TextXAlignment.Right
-SelectedCrateLabel.TextTruncate = Enum.TextTruncate.AtEnd
-SelectedCrateLabel.Parent = CrateInfoPanel
+    local selLbl = Instance.new("TextLabel")
+    selLbl.Size = UDim2.new(0.58, -12, 0, 22)
+    selLbl.Position = UDim2.new(0.42, 0, 0, 6)
+    selLbl.BackgroundTransparency = 1
+    selLbl.Text = "Selected: None"
+    selLbl.TextColor3 = Palette.Accent2
+    selLbl.TextSize = 12
+    selLbl.Font = Enum.Font.GothamBold
+    selLbl.TextXAlignment = Enum.TextXAlignment.Right
+    selLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    selLbl.Parent = panel
+    Refs.SelectedCrateLabel = selLbl
 
-local CrateStatsLabel = Instance.new("TextLabel")
-CrateStatsLabel.Size = UDim2.new(1, -24, 0, 16)
-CrateStatsLabel.Position = UDim2.new(0, 12, 0, 28)
-CrateStatsLabel.BackgroundTransparency = 1
-CrateStatsLabel.Text = "Opened: 0  |  Selected Owned: 0"
-CrateStatsLabel.TextColor3 = Palette.TextDark
-CrateStatsLabel.TextSize = 11
-CrateStatsLabel.Font = Enum.Font.GothamMedium
-CrateStatsLabel.TextXAlignment = Enum.TextXAlignment.Left
-CrateStatsLabel.Parent = CrateInfoPanel
+    local stLbl = Instance.new("TextLabel")
+    stLbl.Size = UDim2.new(1, -24, 0, 16)
+    stLbl.Position = UDim2.new(0, 12, 0, 28)
+    stLbl.BackgroundTransparency = 1
+    stLbl.Text = "Opened: 0  |  Selected Owned: 0"
+    stLbl.TextColor3 = Palette.TextDark
+    stLbl.TextSize = 11
+    stLbl.Font = Enum.Font.GothamMedium
+    stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.Parent = panel
+    Refs.CrateStatsLabel = stLbl
 
-local CrateStatusBadge = Instance.new("Frame")
-CrateStatusBadge.Size = UDim2.new(1, -24, 0, 22)
-CrateStatusBadge.Position = UDim2.new(0, 12, 1, -28)
-CrateStatusBadge.BackgroundColor3 = Palette.Panel2
-CrateStatusBadge.Parent = CrateInfoPanel
-applyCorner(CrateStatusBadge, 5)
+    local badge = Instance.new("Frame")
+    badge.Size = UDim2.new(1, -24, 0, 22)
+    badge.Position = UDim2.new(0, 12, 1, -28)
+    badge.BackgroundColor3 = Palette.Panel2
+    badge.Parent = panel
+    applyCorner(badge, 5)
 
-local CrateStatusText = Instance.new("TextLabel")
-CrateStatusText.Size = UDim2.new(1, -12, 1, 0)
-CrateStatusText.Position = UDim2.new(0, 6, 0, 0)
-CrateStatusText.BackgroundTransparency = 1
-CrateStatusText.Text = "STATUS: INITIALIZING..."
-CrateStatusText.TextColor3 = Palette.TextDark
-CrateStatusText.TextSize = 11
-CrateStatusText.Font = Enum.Font.GothamBold
-CrateStatusText.TextXAlignment = Enum.TextXAlignment.Left
-CrateStatusText.TextTruncate = Enum.TextTruncate.AtEnd
-CrateStatusText.Parent = CrateStatusBadge
+    local cTxt = Instance.new("TextLabel")
+    cTxt.Size = UDim2.new(1, -12, 1, 0)
+    cTxt.Position = UDim2.new(0, 6, 0, 0)
+    cTxt.BackgroundTransparency = 1
+    cTxt.Text = "STATUS: INITIALIZING..."
+    cTxt.TextColor3 = Palette.TextDark
+    cTxt.TextSize = 11
+    cTxt.Font = Enum.Font.GothamBold
+    cTxt.TextXAlignment = Enum.TextXAlignment.Left
+    cTxt.TextTruncate = Enum.TextTruncate.AtEnd
+    cTxt.Parent = badge
+    Refs.CrateStatusText = cTxt
 
-local CrateScroll = Instance.new("ScrollingFrame")
-CrateScroll.Name = "CrateScroll"
-CrateScroll.Size = UDim2.new(1, 0, 0, 128)
-CrateScroll.Position = UDim2.new(0, 0, 0, 84)
-CrateScroll.BackgroundColor3 = Palette.Background2
-CrateScroll.BorderSizePixel = 0
-CrateScroll.ScrollBarThickness = 5
-CrateScroll.ScrollBarImageColor3 = Palette.Accent2
-CrateScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-CrateScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-CrateScroll.Parent = InventoryPage
-applyCorner(CrateScroll, 8)
-applyStroke(CrateScroll, Palette.Stroke, 2)
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, 0, 0, 128)
+    scroll.Position = UDim2.new(0, 0, 0, 84)
+    scroll.BackgroundColor3 = Palette.Background2
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 5
+    scroll.ScrollBarImageColor3 = Palette.Accent2
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scroll.Parent = InventoryPage
+    applyCorner(scroll, 8)
+    applyStroke(scroll, Palette.Stroke, 2)
+    Refs.CrateScroll = scroll
 
-local CrateGridLayout = Instance.new("UIGridLayout")
-CrateGridLayout.CellSize = UDim2.new(0.315, 0, 0, 96)
-CrateGridLayout.CellPadding = UDim2.new(0.025, 0, 0, 8)
-CrateGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-CrateGridLayout.Parent = CrateScroll
+    local layout = Instance.new("UIGridLayout")
+    layout.CellSize = UDim2.new(0.315, 0, 0, 96)
+    layout.CellPadding = UDim2.new(0.025, 0, 0, 8)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = scroll
 
-local CrateGridPad = Instance.new("UIPadding")
-CrateGridPad.PaddingTop = UDim.new(0, 8)
-CrateGridPad.PaddingBottom = UDim.new(0, 8)
-CrateGridPad.PaddingLeft = UDim.new(0, 8)
-CrateGridPad.PaddingRight = UDim.new(0, 8)
-CrateGridPad.Parent = CrateScroll
-
--- Crate State
-local selectedCrateId = nil
-local crateUse10x = true
-local crateUse1x = true
-local autoOpenEnabled = false
-local totalCratesOpened = 0
-local isCrateBusy = false
-local CrateCards = {}
-
-local CRATE_RATE = 1.90
-local CRATE_BURST = 2
-local crateTokens = CRATE_BURST
-local lastCrateTokenTick = os.clock()
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 8)
+    pad.PaddingBottom = UDim.new(0, 8)
+    pad.PaddingLeft = UDim.new(0, 8)
+    pad.PaddingRight = UDim.new(0, 8)
+    pad.Parent = scroll
+end
 
 local function getAllCrateDefinitions()
     local defs = {}
     local seen = {}
 
-    if Items and type(Items.List) == "table" then
-        for id, item in pairs(Items.List) do
+    if S.Items and type(S.Items.List) == "table" then
+        for id, item in pairs(S.Items.List) do
             if type(item) == "table" and not item.Hidden and (type(item.Crate) == "table" or item.Category == "Crates") then
                 seen[id] = true
                 table.insert(defs, {
@@ -1389,7 +1596,7 @@ local function getAllCrateDefinitions()
     if pd and type(pd.Items) == "table" then
         for id, count in pairs(pd.Items) do
             if not seen[id] and type(count) == "number" and count > 0 then
-                local item = Items and Items.List and Items.List[id]
+                local item = S.Items and S.Items.List and S.Items.List[id]
                 local isCrate = (item and (type(item.Crate) == "table" or item.Category == "Crates"))
                     or (not item and string.find(string.lower(tostring(id)), "crate", 1, true) ~= nil)
                 if isCrate then
@@ -1408,9 +1615,7 @@ local function getAllCrateDefinitions()
     end
 
     table.sort(defs, function(a, b)
-        if a.Order == b.Order then
-            return a.Name < b.Name
-        end
+        if a.Order == b.Order then return a.Name < b.Name end
         return a.Order < b.Order
     end)
 
@@ -1418,26 +1623,24 @@ local function getAllCrateDefinitions()
 end
 
 local function updateCrateHeaderInfo()
-    local selDef = nil
-    if selectedCrateId and CrateCards[selectedCrateId] then
-        selDef = CrateCards[selectedCrateId].Def
-    end
-    local count = selectedCrateId and getItemCount(selectedCrateId) or 0
+    local card = S.SelectedCrateId and S.CrateCards[S.SelectedCrateId]
+    local selDef = card and card.Def
+    local count = S.SelectedCrateId and getItemCount(S.SelectedCrateId) or 0
     if selDef then
-        SelectedCrateLabel.Text = string.format("%s (x%s)", selDef.Name, formatNumber(count))
+        Refs.SelectedCrateLabel.Text = string.format("%s (x%s)", selDef.Name, formatNumber(count))
     else
-        SelectedCrateLabel.Text = "Selected: None"
+        Refs.SelectedCrateLabel.Text = "Selected: None"
     end
-    CrateStatsLabel.Text = string.format(
+    Refs.CrateStatsLabel.Text = string.format(
         "Opened: %s  |  Selected Owned: %s",
-        formatNumber(totalCratesOpened),
+        formatNumber(S.TotalOpened),
         formatNumber(count)
     )
 end
 
 local function applyCrateCardHighlight()
-    for id, card in pairs(CrateCards) do
-        local isSel = (id == selectedCrateId)
+    for id, card in pairs(S.CrateCards) do
+        local isSel = (id == S.SelectedCrateId)
         card.Stroke.Color = isSel and Palette.Accent2 or Palette.Stroke
         card.Stroke.Thickness = isSel and 2.5 or 1.5
         tween(card.Button, {
@@ -1448,11 +1651,11 @@ local function applyCrateCardHighlight()
 end
 
 local function refreshCrateCards()
-    if not UI.Running or not LoadReady then
+    if not UI.Running or not S.LoadReady then
         return
     end
-    if not Items then
-        Items = ConfigFolder and safeRequire(ConfigFolder:FindFirstChild("Items"))
+    if not S.Items then
+        S.Items = S.ConfigFolder and safeRequire(S.ConfigFolder:FindFirstChild("Items"))
     end
 
     local defs = getAllCrateDefinitions()
@@ -1461,7 +1664,7 @@ local function refreshCrateCards()
     for idx, def in ipairs(defs) do
         activeIds[def.Id] = true
         local count = getItemCount(def.Id)
-        local existing = CrateCards[def.Id]
+        local existing = S.CrateCards[def.Id]
         local _, rarityCol = getRarityMeta(def.Rarity)
 
         if not existing then
@@ -1473,19 +1676,17 @@ local function refreshCrateCards()
             cardBtn.AutoButtonColor = false
             cardBtn.Active = true
             cardBtn.ClipsDescendants = true
-            cardBtn.Parent = CrateScroll
+            cardBtn.Parent = Refs.CrateScroll
             applyCorner(cardBtn, 8)
             local stroke = applyStroke(cardBtn, Palette.Stroke, 1.5)
 
             local topAccent = Instance.new("Frame")
-            topAccent.Name = "RarityAccent"
             topAccent.Size = UDim2.new(1, 0, 0, 3)
             topAccent.BackgroundColor3 = rarityCol
             topAccent.BorderSizePixel = 0
             topAccent.Parent = cardBtn
 
             local countBadge = Instance.new("TextLabel")
-            countBadge.Name = "Count"
             countBadge.Size = UDim2.new(0, 42, 0, 16)
             countBadge.Position = UDim2.new(1, -46, 0, 6)
             countBadge.BackgroundColor3 = Palette.Background2
@@ -1499,7 +1700,6 @@ local function refreshCrateCards()
 
             local hasImage = (type(def.Image) == "string" and def.Image ~= "")
             local imgLabel = Instance.new("ImageLabel")
-            imgLabel.Name = "Icon"
             imgLabel.Size = UDim2.new(0, 46, 0, 46)
             imgLabel.Position = UDim2.new(0.5, -23, 0, 16)
             imgLabel.BackgroundTransparency = 1
@@ -1509,7 +1709,6 @@ local function refreshCrateCards()
             imgLabel.Parent = cardBtn
 
             local nameLabel = Instance.new("TextLabel")
-            nameLabel.Name = "CrateName"
             if hasImage then
                 nameLabel.Size = UDim2.new(1, -8, 0, 26)
                 nameLabel.Position = UDim2.new(0, 4, 1, -28)
@@ -1526,7 +1725,7 @@ local function refreshCrateCards()
             nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
             nameLabel.Parent = cardBtn
 
-            CrateCards[def.Id] = {
+            S.CrateCards[def.Id] = {
                 Button = cardBtn,
                 Stroke = stroke,
                 CountLabel = countBadge,
@@ -1537,13 +1736,13 @@ local function refreshCrateCards()
             }
 
             addConnection(cardBtn.MouseButton1Click:Connect(function()
-                selectedCrateId = def.Id
+                S.SelectedCrateId = def.Id
                 applyCrateCardHighlight()
-                CrateStatusText.Text = "STATUS: SELECTED " .. string.upper(def.Name)
+                Refs.CrateStatusText.Text = "STATUS: SELECTED " .. string.upper(def.Name)
             end))
 
-            if not selectedCrateId then
-                selectedCrateId = def.Id
+            if not S.SelectedCrateId then
+                S.SelectedCrateId = def.Id
             end
         else
             existing.Button.LayoutOrder = idx
@@ -1567,16 +1766,15 @@ local function refreshCrateCards()
             existing.NameLabel.Text = def.Name
         end
 
-        local cardObj = CrateCards[def.Id]
-        cardObj.CountLabel.BackgroundColor3 = count > 0 and Palette.Accent or Palette.Background2
+        S.CrateCards[def.Id].CountLabel.BackgroundColor3 = count > 0 and Palette.Accent or Palette.Background2
     end
 
-    for id, card in pairs(CrateCards) do
+    for id, card in pairs(S.CrateCards) do
         if not activeIds[id] then
             card.Button:Destroy()
-            CrateCards[id] = nil
-            if selectedCrateId == id then
-                selectedCrateId = nil
+            S.CrateCards[id] = nil
+            if S.SelectedCrateId == id then
+                S.SelectedCrateId = nil
             end
         end
     end
@@ -1586,90 +1784,99 @@ end
 
 local function waitCrateToken()
     local now = os.clock()
-    crateTokens = math.min(CRATE_BURST, crateTokens + (now - lastCrateTokenTick) * CRATE_RATE)
-    lastCrateTokenTick = now
+    S.CrateTokens = math.min(2, S.CrateTokens + (now - S.CrateTokenTick) * 1.90)
+    S.CrateTokenTick = now
 
-    if crateTokens < 1 then
-        task.wait((1 - crateTokens) / CRATE_RATE)
+    if S.CrateTokens < 1 then
+        task.wait((1 - S.CrateTokens) / 1.90)
         if not UI.Running then
             return false
         end
         now = os.clock()
-        crateTokens = math.min(CRATE_BURST, crateTokens + (now - lastCrateTokenTick) * CRATE_RATE)
-        lastCrateTokenTick = now
+        S.CrateTokens = math.min(2, S.CrateTokens + (now - S.CrateTokenTick) * 1.90)
+        S.CrateTokenTick = now
     end
 
-    crateTokens = crateTokens - 1
+    S.CrateTokens = S.CrateTokens - 1
     return true
 end
 
 local function performOpenCrate(crateId, amount)
-    if not UI.Running then
-        return false, "Stopped"
-    end
-    if not LoadReady then
-        CrateStatusText.Text = "STATUS: WAITING LOAD DELAY..."
+    if not UI.Running then return false, "Stopped" end
+    if not S.LoadReady then
+        Refs.CrateStatusText.Text = "STATUS: WAITING LOAD DELAY..."
         return false, "Loading"
     end
 
     local allowed, serverType = canRunLobbyAction()
     if not allowed then
-        CrateStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
+        Refs.CrateStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
         return false, "Lobby only"
     end
 
     if not LocalPlayer:GetAttribute("DataLoaded") then
-        CrateStatusText.Text = "STATUS: WAITING FOR DATA"
+        Refs.CrateStatusText.Text = "STATUS: WAITING FOR DATA"
         return false, "Data loading"
     end
 
     if not crateId then
-        CrateStatusText.Text = "STATUS: SELECT A CRATE"
+        Refs.CrateStatusText.Text = "STATUS: SELECT A CRATE"
         return false, "No crate selected"
     end
 
-    if not OpenCrateRemote or not OpenCrateRemote.Parent then
-        OpenCrateRemote = getRemote("OpenCrate")
-        if not OpenCrateRemote then
-            CrateStatusText.Text = "STATUS: OPENCRATE REMOTE MISSING"
-            return false, "Remote missing"
-        end
+    local rem = getRemote("OpenCrate")
+    if not rem then
+        Refs.CrateStatusText.Text = "STATUS: OPENCRATE REMOTE MISSING"
+        return false, "Remote missing"
     end
 
     if not waitCrateToken() then
         return false, "Stopped"
     end
 
-    local card = CrateCards[crateId]
+    local card = S.CrateCards[crateId]
     local cName = (card and card.Def and card.Def.Name) or crateId
-    CrateStatusText.Text = string.format("STATUS: OPENING %dx %s...", amount, cName)
+    Refs.CrateStatusText.Text = string.format("STATUS: OPENING %dx %s...", amount, cName)
 
-    local invokeOk, serverOk, payload = pcall(OpenCrateRemote.InvokeServer, OpenCrateRemote, crateId, amount)
+    local invokeOk, serverOk, payload = pcall(rem.InvokeServer, rem, crateId, amount)
     if not invokeOk then
         local errMsg = tostring(serverOk or "Invoke error")
-        CrateStatusText.Text = "RETRYING: " .. errMsg
+        Refs.CrateStatusText.Text = "RETRYING: " .. errMsg
         return false, errMsg
     end
 
     if not serverOk then
         local errMsg = (type(payload) == "string" and payload ~= "") and payload or "Open failed"
         if errMsg == "Too many requests" or errMsg == "Server is busy" then
-            crateTokens = 0
-            lastCrateTokenTick = os.clock()
+            S.CrateTokens = 0
+            S.CrateTokenTick = os.clock()
         end
-        CrateStatusText.Text = "RETRYING: " .. errMsg
+        Refs.CrateStatusText.Text = "RETRYING: " .. errMsg
         return false, errMsg
     end
 
     local openedCount = (type(payload) == "table" and #payload > 0) and #payload or amount
-    totalCratesOpened = totalCratesOpened + openedCount
+    S.TotalOpened = S.TotalOpened + openedCount
     local pd = resolvePlayerData()
     if pd and type(pd.Items) == "table" and type(pd.Items[crateId]) == "number" then
         pd.Items[crateId] = math.max(0, pd.Items[crateId] - openedCount)
     end
     refreshCrateCards()
-    CrateStatusText.Text = string.format("STATUS: OPENED %dx %s", openedCount, cName)
+    Refs.CrateStatusText.Text = string.format("STATUS: OPENED %dx %s", openedCount, cName)
     return true, payload
+end
+
+local function triggerManualOpen(amount)
+    if S.CrateBusy and (os.clock() - S.CrateBusySince) < 5 then
+        return
+    end
+    S.CrateBusy = true
+    S.CrateBusySince = os.clock()
+    local ok, err = pcall(performOpenCrate, S.SelectedCrateId, amount)
+    if not ok then
+        Refs.CrateStatusText.Text = "ERROR: " .. tostring(err)
+    end
+    S.CrateBusy = false
 end
 
 createActionButton(
@@ -1679,10 +1886,7 @@ createActionButton(
     UDim2.new(0.485, 0, 0, 40),
     UDim2.new(0, 0, 0, 220),
     function()
-        if isCrateBusy then return end
-        isCrateBusy = true
-        pcall(performOpenCrate, selectedCrateId, 1)
-        isCrateBusy = false
+        triggerManualOpen(1)
     end
 )
 
@@ -1693,12 +1897,9 @@ createActionButton(
     UDim2.new(0.485, 0, 0, 40),
     UDim2.new(0.515, 0, 0, 220),
     function()
-        if isCrateBusy then return end
-        isCrateBusy = true
-        local card = selectedCrateId and CrateCards[selectedCrateId]
+        local card = S.SelectedCrateId and S.CrateCards[S.SelectedCrateId]
         local multi = (card and card.Def and card.Def.Multi) or 10
-        pcall(performOpenCrate, selectedCrateId, multi)
-        isCrateBusy = false
+        triggerManualOpen(multi)
     end
 )
 
@@ -1712,7 +1913,7 @@ createCheckbox(
     UDim2.new(0, 0, 0, 268),
     nil,
     function(val)
-        crateUse10x = val
+        S.Use10xCrate = val
     end
 )
 
@@ -1726,7 +1927,7 @@ createCheckbox(
     UDim2.new(0.515, 0, 0, 268),
     nil,
     function(val)
-        crateUse1x = val
+        S.Use1xCrate = val
     end
 )
 
@@ -1745,867 +1946,784 @@ AutoOpenBtn.Parent = InventoryPage
 applyCorner(AutoOpenBtn, 8)
 applyStroke(AutoOpenBtn, Palette.Stroke, 2)
 
+local function runAutoOpenWorker(mySeq)
+    while UI.Running and S.AutoOpenEnabled and S.AutoOpenSeq == mySeq do
+        if not S.LoadReady then
+            task.wait(0.15)
+        else
+            local loopOk, loopErr = pcall(function()
+                local allowed, serverType = canRunLobbyAction()
+                if not allowed then
+                    Refs.CrateStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
+                    task.wait(0.5)
+                    return
+                end
+
+                if not LocalPlayer:GetAttribute("DataLoaded") then
+                    Refs.CrateStatusText.Text = "STATUS: WAITING FOR DATA"
+                    task.wait(0.25)
+                    return
+                end
+
+                if not S.SelectedCrateId then
+                    Refs.CrateStatusText.Text = "STATUS: SELECT A CRATE"
+                    task.wait(0.25)
+                    return
+                end
+
+                if not S.Use10xCrate and not S.Use1xCrate then
+                    Refs.CrateStatusText.Text = "STATUS: CHECK 10X OR 1X"
+                    task.wait(0.2)
+                    return
+                end
+
+                local count = getItemCount(S.SelectedCrateId)
+                local card = S.CrateCards[S.SelectedCrateId]
+                local multi = (card and card.Def and card.Def.Multi) or 10
+
+                local chosenAmount = nil
+                if S.Use10xCrate and count >= multi then
+                    chosenAmount = multi
+                elseif S.Use1xCrate and count >= 1 then
+                    chosenAmount = 1
+                end
+
+                if not chosenAmount then
+                    Refs.CrateStatusText.Text = string.format("STATUS: WAITING CRATES (%s)", formatNumber(count))
+                    task.wait(0.25)
+                    return
+                end
+
+                if S.CrateBusy and (os.clock() - S.CrateBusySince) < 5 then
+                    task.wait(0.05)
+                    return
+                end
+
+                S.CrateBusy = true
+                S.CrateBusySince = os.clock()
+                local success, errMsg = performOpenCrate(S.SelectedCrateId, chosenAmount)
+                S.CrateBusy = false
+
+                if success then
+                    task.wait(0.05)
+                else
+                    if errMsg == "Too many requests" or errMsg == "Server is busy" then
+                        task.wait(0.5)
+                    else
+                        task.wait(0.3)
+                    end
+                end
+            end)
+
+            if not loopOk then
+                S.CrateBusy = false
+                pcall(function()
+                    Refs.CrateStatusText.Text = "RECOVERED: " .. tostring(loopErr)
+                end)
+                task.wait(0.3)
+            end
+        end
+    end
+end
+
 local function setAutoOpen(val)
-    autoOpenEnabled = val == true
-    if autoOpenEnabled then
+    S.AutoOpenEnabled = val == true
+    S.AutoOpenSeq = S.AutoOpenSeq + 1
+    local mySeq = S.AutoOpenSeq
+
+    if S.AutoOpenEnabled then
         AutoOpenBtn.Text = "AUTO OPEN: ON"
         tween(AutoOpenBtn, { BackgroundColor3 = Palette.Accent2, TextColor3 = Palette.TextLight }, 0.14)
-        if LoadReady then
-            CrateStatusText.Text = "STATUS: AUTO OPENING"
+        if S.LoadReady then
+            Refs.CrateStatusText.Text = "STATUS: CHECKING CRATES..."
         end
+        task.spawn(runAutoOpenWorker, mySeq)
     else
         AutoOpenBtn.Text = "AUTO OPEN: OFF"
         tween(AutoOpenBtn, { BackgroundColor3 = Palette.Panel2, TextColor3 = Palette.TextDark }, 0.14)
-        if LoadReady then
-            CrateStatusText.Text = "STATUS: STOPPED"
+        if S.LoadReady then
+            Refs.CrateStatusText.Text = "STATUS: STOPPED"
         end
     end
 end
 
 addConnection(AutoOpenBtn.MouseButton1Click:Connect(function()
-    setAutoOpen(not autoOpenEnabled)
+    setAutoOpen(not S.AutoOpenEnabled)
 end))
 
 -- ============================================================================
--- TAB 3: QUEUE (WITH CHECKMARKS FOR OPTIONS & MAPS)
+-- TAB 3: QUEUE (CHECKMARKS FOR OPTIONS & MAPS)
 -- ============================================================================
-local QueueLayout = Instance.new("UIListLayout")
-QueueLayout.Padding = UDim.new(0, 8)
-QueueLayout.SortOrder = Enum.SortOrder.LayoutOrder
-QueueLayout.Parent = QueuePage
+local function runQueueWorker(mySeq)
+    while UI.Running and Settings.AutoJoin and S.QueueSeq == mySeq do
+        if S.LoadReady then
+            pcall(function()
+                local allowed, serverType = canRunLobbyAction()
+                if not allowed then
+                    Refs.QueueStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
+                    return
+                end
 
-local QueuePad = Instance.new("UIPadding")
-QueuePad.PaddingRight = UDim.new(0, 6)
-QueuePad.PaddingBottom = UDim.new(0, 6)
-QueuePad.Parent = QueuePage
-
-local QueueInfoPanel = Instance.new("Frame")
-QueueInfoPanel.LayoutOrder = 1
-QueueInfoPanel.Size = UDim2.new(1, 0, 0, 68)
-QueueInfoPanel.BackgroundColor3 = Palette.Panel
-QueueInfoPanel.BorderSizePixel = 0
-QueueInfoPanel.Parent = QueuePage
-applyCorner(QueueInfoPanel, 8)
-applyStroke(QueueInfoPanel, Palette.Stroke, 2)
-
-local QueueTitle = Instance.new("TextLabel")
-QueueTitle.Size = UDim2.new(1, -24, 0, 22)
-QueueTitle.Position = UDim2.new(0, 12, 0, 6)
-QueueTitle.BackgroundTransparency = 1
-QueueTitle.Text = "ELEVATOR QUEUE"
-QueueTitle.TextColor3 = Palette.TextDark
-QueueTitle.TextSize = 15
-QueueTitle.Font = Enum.Font.GothamBold
-QueueTitle.TextXAlignment = Enum.TextXAlignment.Left
-QueueTitle.Parent = QueueInfoPanel
-
-local QueueStatusBadge = Instance.new("Frame")
-QueueStatusBadge.Size = UDim2.new(1, -24, 0, 24)
-QueueStatusBadge.Position = UDim2.new(0, 12, 1, -30)
-QueueStatusBadge.BackgroundColor3 = Palette.Panel2
-QueueStatusBadge.Parent = QueueInfoPanel
-applyCorner(QueueStatusBadge, 5)
-
-local QueueStatusText = Instance.new("TextLabel")
-QueueStatusText.Size = UDim2.new(1, -12, 1, 0)
-QueueStatusText.Position = UDim2.new(0, 6, 0, 0)
-QueueStatusText.BackgroundTransparency = 1
-QueueStatusText.Text = "STATUS: IDLE"
-QueueStatusText.TextColor3 = Palette.TextDark
-QueueStatusText.TextSize = 11
-QueueStatusText.Font = Enum.Font.GothamBold
-QueueStatusText.TextXAlignment = Enum.TextXAlignment.Left
-QueueStatusText.TextTruncate = Enum.TextTruncate.AtEnd
-QueueStatusText.Parent = QueueStatusBadge
-
-local function createSectionHeader(parent, text, order)
-    local lbl = Instance.new("TextLabel")
-    lbl.LayoutOrder = order
-    lbl.Size = UDim2.new(1, 0, 0, 18)
-    lbl.BackgroundTransparency = 1
-    lbl.Text = text
-    lbl.TextColor3 = Palette.Panel2
-    lbl.TextSize = 11
-    lbl.Font = Enum.Font.GothamBold
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Parent = parent
-    return lbl
-end
-
-createSectionHeader(QueuePage, "QUEUE SETTINGS", 2)
-
-createCheckbox(
-    QueuePage,
-    "QueueAutoJoin",
-    "Auto Join Elevator / Pad",
-    "Enters selected open elevator or InvasionPad automatically",
-    Settings.AutoJoin,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    3,
-    function(val)
-        Settings.AutoJoin = val
-        saveConfig()
-        if not val then
-            QueueStatusText.Text = "STATUS: IDLE"
-        end
-    end
-)
-
-createCheckbox(
-    QueuePage,
-    "QueueFriendsOnly",
-    "Friends Only (Host)",
-    "Sets elevator to friends-only when you are host",
-    Settings.FriendsOnly,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    4,
-    function(val)
-        Settings.FriendsOnly = val
-        saveConfig()
-    end
-)
-
-createCheckbox(
-    QueuePage,
-    "QueueStartAlone",
-    "Auto Start When Alone",
-    "Starts elevator immediately if you are alone",
-    Settings.AutoStartAlone,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    5,
-    function(val)
-        Settings.AutoStartAlone = val
-        saveConfig()
-    end
-)
-
-createCheckbox(
-    QueuePage,
-    "QueueAutoRejoin",
-    "Auto Accept Match Rejoin",
-    "Accepts RejoinOffer popups automatically",
-    Settings.AutoAcceptRejoin,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    6,
-    function(val)
-        Settings.AutoAcceptRejoin = val
-        saveConfig()
-    end
-)
-
-createSectionHeader(QueuePage, "TARGET MAPS (CHECKMARK TO SELECT)", 7)
-
-local MapGridFrame = Instance.new("Frame")
-MapGridFrame.LayoutOrder = 8
-MapGridFrame.Size = UDim2.new(1, 0, 0, 126)
-MapGridFrame.BackgroundTransparency = 1
-MapGridFrame.Parent = QueuePage
-
-local MapGridLayout = Instance.new("UIGridLayout")
-MapGridLayout.CellSize = UDim2.new(0.488, 0, 0, 38)
-MapGridLayout.CellPadding = UDim2.new(0.024, 0, 0, 6)
-MapGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-MapGridLayout.Parent = MapGridFrame
-
-local MapCheckboxes = {}
-for idx, mapInfo in ipairs(MAP_ITEMS) do
-    local cb = createCheckbox(
-        MapGridFrame,
-        "MapCheck_" .. mapInfo.Id,
-        mapInfo.Label,
-        nil,
-        Settings.SelectedMaps[mapInfo.Id] == true,
-        UDim2.new(1, 0, 1, 0),
-        UDim2.new(),
-        idx,
-        function(val)
-            Settings.SelectedMaps[mapInfo.Id] = val
-            if mapInfo.Id == "Any" and val then
-                for otherId, otherCb in pairs(MapCheckboxes) do
-                    if otherId ~= "Any" then
-                        Settings.SelectedMaps[otherId] = false
-                        otherCb.Set(false)
+                local anyChecked = Settings.SelectedMaps.Any == true
+                local hasMap = anyChecked
+                if not hasMap then
+                    for _, mVal in pairs(Settings.SelectedMaps) do
+                        if mVal == true then
+                            hasMap = true
+                            break
+                        end
                     end
                 end
-            elseif mapInfo.Id ~= "Any" and val and MapCheckboxes.Any then
-                Settings.SelectedMaps.Any = false
-                MapCheckboxes.Any.Set(false)
+                if not hasMap then
+                    Refs.QueueStatusText.Text = "STATUS: CHECK AT LEAST 1 MAP"
+                    return
+                end
+
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                if not (hrp and hrp.Parent and hum and hum.Health > 0) then
+                    Refs.QueueStatusText.Text = "STATUS: WAITING CHARACTER"
+                    return
+                end
+
+                local myIdStr = tostring(LocalPlayer.UserId)
+                local elevators = workspace:FindFirstChild("Elevators")
+                local currentElevator = nil
+                local currentPlayers = {}
+
+                if elevators then
+                    for _, elev in ipairs(elevators:GetChildren()) do
+                        local pAttr = tostring(elev:GetAttribute("Players") or "")
+                        if pAttr ~= "" then
+                            local ids = string.split(pAttr, ",")
+                            if table.find(ids, myIdStr) then
+                                currentElevator = elev
+                                currentPlayers = ids
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if currentElevator then
+                    local elevStatus = currentElevator:GetAttribute("Status")
+                    local mapId = tostring(currentElevator:GetAttribute("MapId") or "Map")
+                    if elevStatus == "Teleporting" then
+                        Refs.QueueStatusText.Text = "STATUS: TELEPORTING TO " .. string.upper(mapId)
+                        return
+                    end
+
+                    local isHost = (currentPlayers[1] == myIdStr)
+                    if isHost then
+                        if Settings.FriendsOnly and currentElevator:GetAttribute("FriendsOnly") ~= true then
+                            local fRemote = getRemote("ElevatorFriends")
+                            if fRemote then fRemote:FireServer(true) end
+                        end
+                        if Settings.AutoStartAlone and #currentPlayers == 1 then
+                            local sRemote = getRemote("ElevatorStart")
+                            if sRemote then
+                                Refs.QueueStatusText.Text = "STATUS: STARTING (" .. mapId .. ")"
+                                sRemote:FireServer()
+                                return
+                            end
+                        end
+                    end
+
+                    Refs.QueueStatusText.Text = string.format("STATUS: IN ELEVATOR %s (%ds)", mapId, tonumber(currentElevator:GetAttribute("Timer")) or 0)
+                    return
+                end
+
+                if Settings.SelectedMaps.london == true then
+                    local invPad = workspace:FindFirstChild("InvasionPad")
+                    local padPart = invPad and (invPad:IsA("BasePart") and invPad or invPad:FindFirstChildWhichIsA("BasePart", true))
+                    if padPart then
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                        hrp.CFrame = padPart.CFrame + Vector3.new(0, 3.5, 0)
+                        Refs.QueueStatusText.Text = "STATUS: ENTERING INVASION PAD"
+                        return
+                    end
+                end
+
+                if elevators then
+                    local chosenElev = nil
+                    local bestScore = -1
+                    for _, elev in ipairs(elevators:GetChildren()) do
+                        local mId = tostring(elev:GetAttribute("MapId") or "")
+                        local elevStatus = elev:GetAttribute("Status")
+                        local pAttr = tostring(elev:GetAttribute("Players") or "")
+                        local count = (pAttr == "") and 0 or #string.split(pAttr, ",")
+                        local maxP = tonumber(elev:GetAttribute("MaxPlayers")) or 4
+                        if elevStatus ~= "Teleporting" and count < maxP then
+                            if anyChecked or Settings.SelectedMaps[mId] == true then
+                                local score = (count == 0) and 100 or (10 - count)
+                                if score > bestScore then
+                                    bestScore = score
+                                    chosenElev = elev
+                                end
+                            end
+                        end
+                    end
+
+                    if chosenElev then
+                        local zone = chosenElev:FindFirstChild("Zone") or chosenElev.PrimaryPart or chosenElev:FindFirstChildWhichIsA("BasePart", true)
+                        if zone and zone:IsA("BasePart") then
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            hrp.AssemblyAngularVelocity = Vector3.zero
+                            hrp.CFrame = zone.CFrame + Vector3.new(0, 3.2, 0)
+                            Refs.QueueStatusText.Text = "STATUS: JOINED " .. tostring(chosenElev:GetAttribute("MapId") or chosenElev.Name)
+                            return
+                        end
+                    end
+                end
+
+                Refs.QueueStatusText.Text = "STATUS: SEARCHING ELEVATOR..."
+            end)
+        end
+        task.wait(1.5)
+    end
+end
+
+do
+    local ql = Instance.new("UIListLayout")
+    ql.Padding = UDim.new(0, 8)
+    ql.SortOrder = Enum.SortOrder.LayoutOrder
+    ql.Parent = QueuePage
+
+    local qp = Instance.new("UIPadding")
+    qp.PaddingRight = UDim.new(0, 6)
+    qp.PaddingBottom = UDim.new(0, 6)
+    qp.Parent = QueuePage
+
+    local qPanel = Instance.new("Frame")
+    qPanel.LayoutOrder = 1
+    qPanel.Size = UDim2.new(1, 0, 0, 68)
+    qPanel.BackgroundColor3 = Palette.Panel
+    qPanel.BorderSizePixel = 0
+    qPanel.Parent = QueuePage
+    applyCorner(qPanel, 8)
+    applyStroke(qPanel, Palette.Stroke, 2)
+
+    local qTitle = Instance.new("TextLabel")
+    qTitle.Size = UDim2.new(1, -24, 0, 22)
+    qTitle.Position = UDim2.new(0, 12, 0, 6)
+    qTitle.BackgroundTransparency = 1
+    qTitle.Text = "ELEVATOR QUEUE"
+    qTitle.TextColor3 = Palette.TextDark
+    qTitle.TextSize = 15
+    qTitle.Font = Enum.Font.GothamBold
+    qTitle.TextXAlignment = Enum.TextXAlignment.Left
+    qTitle.Parent = qPanel
+
+    local qBadge = Instance.new("Frame")
+    qBadge.Size = UDim2.new(1, -24, 0, 24)
+    qBadge.Position = UDim2.new(0, 12, 1, -30)
+    qBadge.BackgroundColor3 = Palette.Panel2
+    qBadge.Parent = qPanel
+    applyCorner(qBadge, 5)
+
+    local qTxt = Instance.new("TextLabel")
+    qTxt.Size = UDim2.new(1, -12, 1, 0)
+    qTxt.Position = UDim2.new(0, 6, 0, 0)
+    qTxt.BackgroundTransparency = 1
+    qTxt.Text = "STATUS: IDLE"
+    qTxt.TextColor3 = Palette.TextDark
+    qTxt.TextSize = 11
+    qTxt.Font = Enum.Font.GothamBold
+    qTxt.TextXAlignment = Enum.TextXAlignment.Left
+    qTxt.TextTruncate = Enum.TextTruncate.AtEnd
+    qTxt.Parent = qBadge
+    Refs.QueueStatusText = qTxt
+
+    createSectionHeader(QueuePage, "QUEUE SETTINGS", 2)
+
+    createCheckbox(
+        QueuePage,
+        "QueueAutoJoin",
+        "Auto Join Elevator / Pad",
+        "Enters selected open elevator or InvasionPad automatically",
+        Settings.AutoJoin,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        3,
+        function(val)
+            Settings.AutoJoin = val
+            saveConfig()
+            S.QueueSeq = S.QueueSeq + 1
+            if val then
+                task.spawn(runQueueWorker, S.QueueSeq)
+            else
+                Refs.QueueStatusText.Text = "STATUS: IDLE"
             end
+        end
+    )
+
+    createCheckbox(
+        QueuePage,
+        "QueueFriendsOnly",
+        "Friends Only (Host)",
+        "Sets elevator to friends-only when you are host",
+        Settings.FriendsOnly,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        4,
+        function(val)
+            Settings.FriendsOnly = val
             saveConfig()
         end
     )
-    MapCheckboxes[mapInfo.Id] = cb
-end
 
-local LeaveBtnHolder = Instance.new("Frame")
-LeaveBtnHolder.LayoutOrder = 9
-LeaveBtnHolder.Size = UDim2.new(1, 0, 0, 40)
-LeaveBtnHolder.BackgroundTransparency = 1
-LeaveBtnHolder.Parent = QueuePage
-
-createActionButton(
-    LeaveBtnHolder,
-    "LeaveElevatorBtn",
-    "LEAVE ELEVATOR",
-    UDim2.new(1, 0, 1, 0),
-    UDim2.new(0, 0, 0, 0),
-    function()
-        local leaveRemote = getRemote("ElevatorLeave")
-        if leaveRemote then
-            pcall(leaveRemote.FireServer, leaveRemote)
-            QueueStatusText.Text = "STATUS: LEFT ELEVATOR"
+    createCheckbox(
+        QueuePage,
+        "QueueStartAlone",
+        "Auto Start When Alone",
+        "Starts elevator immediately if you are alone",
+        Settings.AutoStartAlone,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        5,
+        function(val)
+            Settings.AutoStartAlone = val
+            saveConfig()
         end
+    )
+
+    createCheckbox(
+        QueuePage,
+        "QueueAutoRejoin",
+        "Auto Accept Match Rejoin",
+        "Accepts RejoinOffer popups automatically",
+        Settings.AutoAcceptRejoin,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        6,
+        function(val)
+            Settings.AutoAcceptRejoin = val
+            saveConfig()
+        end
+    )
+
+    createSectionHeader(QueuePage, "TARGET MAPS (CHECKMARK TO SELECT)", 7)
+
+    local mapGrid = Instance.new("Frame")
+    mapGrid.LayoutOrder = 8
+    mapGrid.Size = UDim2.new(1, 0, 0, 126)
+    mapGrid.BackgroundTransparency = 1
+    mapGrid.Parent = QueuePage
+
+    local mapLayout = Instance.new("UIGridLayout")
+    mapLayout.CellSize = UDim2.new(0.488, 0, 0, 38)
+    mapLayout.CellPadding = UDim2.new(0.024, 0, 0, 6)
+    mapLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    mapLayout.Parent = mapGrid
+
+    for idx, mapInfo in ipairs(MAP_ITEMS) do
+        local cb = createCheckbox(
+            mapGrid,
+            "MapCheck_" .. mapInfo.Id,
+            mapInfo.Label,
+            nil,
+            Settings.SelectedMaps[mapInfo.Id] == true,
+            UDim2.new(1, 0, 1, 0),
+            UDim2.new(),
+            idx,
+            function(val)
+                Settings.SelectedMaps[mapInfo.Id] = val
+                if mapInfo.Id == "Any" and val then
+                    for otherId, otherCb in pairs(S.MapCheckboxes) do
+                        if otherId ~= "Any" then
+                            Settings.SelectedMaps[otherId] = false
+                            otherCb.Set(false)
+                        end
+                    end
+                elseif mapInfo.Id ~= "Any" and val and S.MapCheckboxes.Any then
+                    Settings.SelectedMaps.Any = false
+                    S.MapCheckboxes.Any.Set(false)
+                end
+                saveConfig()
+            end
+        )
+        S.MapCheckboxes[mapInfo.Id] = cb
     end
-)
+
+    local leaveHolder = Instance.new("Frame")
+    leaveHolder.LayoutOrder = 9
+    leaveHolder.Size = UDim2.new(1, 0, 0, 40)
+    leaveHolder.BackgroundTransparency = 1
+    leaveHolder.Parent = QueuePage
+
+    createActionButton(
+        leaveHolder,
+        "LeaveElevatorBtn",
+        "LEAVE ELEVATOR",
+        UDim2.new(1, 0, 1, 0),
+        UDim2.new(0, 0, 0, 0),
+        function()
+            local leaveRemote = getRemote("ElevatorLeave")
+            if leaveRemote then
+                pcall(leaveRemote.FireServer, leaveRemote)
+                Refs.QueueStatusText.Text = "STATUS: LEFT ELEVATOR"
+            end
+        end
+    )
+end
 
 -- ============================================================================
 -- TAB 4: SETTINGS (LOAD DELAY CHECKMARK + SLIDER + WRITABLE BOX)
 -- ============================================================================
-local SettingsLayout = Instance.new("UIListLayout")
-SettingsLayout.Padding = UDim.new(0, 8)
-SettingsLayout.SortOrder = Enum.SortOrder.LayoutOrder
-SettingsLayout.Parent = SettingsPage
+do
+    local sl = Instance.new("UIListLayout")
+    sl.Padding = UDim.new(0, 8)
+    sl.SortOrder = Enum.SortOrder.LayoutOrder
+    sl.Parent = SettingsPage
 
-local SettingsPad = Instance.new("UIPadding")
-SettingsPad.PaddingRight = UDim.new(0, 6)
-SettingsPad.PaddingBottom = UDim.new(0, 6)
-SettingsPad.Parent = SettingsPage
+    local sp = Instance.new("UIPadding")
+    sp.PaddingRight = UDim.new(0, 6)
+    sp.PaddingBottom = UDim.new(0, 6)
+    sp.Parent = SettingsPage
 
-createSectionHeader(SettingsPage, "STARTUP LOAD DELAY", 1)
+    createSectionHeader(SettingsPage, "STARTUP LOAD DELAY", 1)
 
-createCheckbox(
-    SettingsPage,
-    "LoadDelayToggle",
-    "Wait Before Load",
-    "Waits the set seconds after joining before running",
-    Settings.LoadDelayEnabled,
-    UDim2.new(1, 0, 0, 44),
-    UDim2.new(),
-    2,
-    function(val)
-        Settings.LoadDelayEnabled = val
+    createCheckbox(
+        SettingsPage,
+        "LoadDelayToggle",
+        "Wait Before Load",
+        "Waits the set seconds after joining before running",
+        Settings.LoadDelayEnabled,
+        UDim2.new(1, 0, 0, 44),
+        UDim2.new(),
+        2,
+        function(val)
+            Settings.LoadDelayEnabled = val
+            saveConfig()
+        end
+    )
+
+    local sliderCard = Instance.new("Frame")
+    sliderCard.LayoutOrder = 3
+    sliderCard.Size = UDim2.new(1, 0, 0, 74)
+    sliderCard.BackgroundColor3 = Palette.Background2
+    sliderCard.Parent = SettingsPage
+    applyCorner(sliderCard, 8)
+    applyStroke(sliderCard, Palette.Stroke, 1.5)
+
+    local sTitle = Instance.new("TextLabel")
+    sTitle.Size = UDim2.new(0.6, -12, 0, 22)
+    sTitle.Position = UDim2.new(0, 12, 0, 8)
+    sTitle.BackgroundTransparency = 1
+    sTitle.Text = "Load Wait Time (Seconds)"
+    sTitle.TextColor3 = Palette.TextLight
+    sTitle.TextSize = 12
+    sTitle.Font = Enum.Font.GothamBold
+    sTitle.TextXAlignment = Enum.TextXAlignment.Left
+    sTitle.Parent = sliderCard
+
+    local secBox = Instance.new("TextBox")
+    secBox.Size = UDim2.new(0, 64, 0, 24)
+    secBox.Position = UDim2.new(1, -104, 0, 7)
+    secBox.BackgroundColor3 = Palette.Panel2
+    secBox.TextColor3 = Palette.TextDark
+    secBox.TextSize = 12
+    secBox.Font = Enum.Font.GothamBold
+    secBox.Text = tostring(Settings.LoadDelaySeconds)
+    secBox.ClearTextOnFocus = false
+    secBox.Parent = sliderCard
+    applyCorner(secBox, 6)
+    applyStroke(secBox, Palette.Stroke, 1.5)
+
+    local unitLbl = Instance.new("TextLabel")
+    unitLbl.Size = UDim2.new(0, 32, 0, 24)
+    unitLbl.Position = UDim2.new(1, -36, 0, 7)
+    unitLbl.BackgroundTransparency = 1
+    unitLbl.Text = "sec"
+    unitLbl.TextColor3 = Palette.Panel2
+    unitLbl.TextSize = 11
+    unitLbl.Font = Enum.Font.GothamBold
+    unitLbl.TextXAlignment = Enum.TextXAlignment.Left
+    unitLbl.Parent = sliderCard
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -24, 0, 10)
+    track.Position = UDim2.new(0, 12, 0, 44)
+    track.BackgroundColor3 = Palette.Panel2
+    track.Active = true
+    track.Parent = sliderCard
+    applyCorner(track, 5)
+    applyStroke(track, Palette.Stroke, 1)
+
+    local MAX_SECS = 30
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(math.clamp(Settings.LoadDelaySeconds / MAX_SECS, 0, 1), 0, 1, 0)
+    fill.BackgroundColor3 = Palette.Accent2
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    applyCorner(fill, 5)
+
+    local knob = Instance.new("Frame")
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = UDim2.new(math.clamp(Settings.LoadDelaySeconds / MAX_SECS, 0, 1), 0, 0.5, 0)
+    knob.BackgroundColor3 = Palette.Panel
+    knob.Parent = track
+    applyCorner(knob, 9)
+    applyStroke(knob, Palette.Stroke, 2)
+
+    local function applyDelayValue(secondsVal)
+        local clamped = math.clamp(tonumber(secondsVal) or 5, 0, 60)
+        clamped = math.floor(clamped * 10 + 0.5) / 10
+        Settings.LoadDelaySeconds = clamped
+        local ratio = math.clamp(clamped / MAX_SECS, 0, 1)
+        fill.Size = UDim2.new(ratio, 0, 1, 0)
+        knob.Position = UDim2.new(ratio, 0, 0.5, 0)
+        secBox.Text = tostring(clamped)
         saveConfig()
     end
-)
 
--- Slider + Writable Seconds Box Card
-local SliderCard = Instance.new("Frame")
-SliderCard.Name = "LoadDelaySliderCard"
-SliderCard.LayoutOrder = 3
-SliderCard.Size = UDim2.new(1, 0, 0, 74)
-SliderCard.BackgroundColor3 = Palette.Background2
-SliderCard.Parent = SettingsPage
-applyCorner(SliderCard, 8)
-applyStroke(SliderCard, Palette.Stroke, 1.5)
-
-local SliderTitle = Instance.new("TextLabel")
-SliderTitle.Size = UDim2.new(0.6, -12, 0, 22)
-SliderTitle.Position = UDim2.new(0, 12, 0, 8)
-SliderTitle.BackgroundTransparency = 1
-SliderTitle.Text = "Load Wait Time (Seconds)"
-SliderTitle.TextColor3 = Palette.TextLight
-SliderTitle.TextSize = 12
-SliderTitle.Font = Enum.Font.GothamBold
-SliderTitle.TextXAlignment = Enum.TextXAlignment.Left
-SliderTitle.Parent = SliderCard
-
-local SecBox = Instance.new("TextBox")
-SecBox.Name = "SecondsInput"
-SecBox.Size = UDim2.new(0, 64, 0, 24)
-SecBox.Position = UDim2.new(1, -104, 0, 7)
-SecBox.BackgroundColor3 = Palette.Panel2
-SecBox.TextColor3 = Palette.TextDark
-SecBox.TextSize = 12
-SecBox.Font = Enum.Font.GothamBold
-SecBox.Text = tostring(Settings.LoadDelaySeconds)
-SecBox.ClearTextOnFocus = false
-SecBox.Parent = SliderCard
-applyCorner(SecBox, 6)
-applyStroke(SecBox, Palette.Stroke, 1.5)
-
-local SecUnitLabel = Instance.new("TextLabel")
-SecUnitLabel.Size = UDim2.new(0, 32, 0, 24)
-SecUnitLabel.Position = UDim2.new(1, -36, 0, 7)
-SecUnitLabel.BackgroundTransparency = 1
-SecUnitLabel.Text = "sec"
-SecUnitLabel.TextColor3 = Palette.Panel2
-SecUnitLabel.TextSize = 11
-SecUnitLabel.Font = Enum.Font.GothamBold
-SecUnitLabel.TextXAlignment = Enum.TextXAlignment.Left
-SecUnitLabel.Parent = SliderCard
-
-local SliderTrack = Instance.new("Frame")
-SliderTrack.Name = "Track"
-SliderTrack.Size = UDim2.new(1, -24, 0, 10)
-SliderTrack.Position = UDim2.new(0, 12, 0, 44)
-SliderTrack.BackgroundColor3 = Palette.Panel2
-SliderTrack.Active = true
-SliderTrack.Parent = SliderCard
-applyCorner(SliderTrack, 5)
-applyStroke(SliderTrack, Palette.Stroke, 1)
-
-local MAX_SLIDER_SECS = 30
-local SliderFill = Instance.new("Frame")
-SliderFill.Name = "Fill"
-SliderFill.Size = UDim2.new(math.clamp(Settings.LoadDelaySeconds / MAX_SLIDER_SECS, 0, 1), 0, 1, 0)
-SliderFill.BackgroundColor3 = Palette.Accent2
-SliderFill.BorderSizePixel = 0
-SliderFill.Parent = SliderTrack
-applyCorner(SliderFill, 5)
-
-local SliderKnob = Instance.new("Frame")
-SliderKnob.Name = "Knob"
-SliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
-SliderKnob.Size = UDim2.new(0, 18, 0, 18)
-SliderKnob.Position = UDim2.new(math.clamp(Settings.LoadDelaySeconds / MAX_SLIDER_SECS, 0, 1), 0, 0.5, 0)
-SliderKnob.BackgroundColor3 = Palette.Panel
-SliderKnob.Parent = SliderTrack
-applyCorner(SliderKnob, 9)
-applyStroke(SliderKnob, Palette.Stroke, 2)
-
-local function applyDelayValue(secondsVal, fromTextBox)
-    local clamped = math.clamp(tonumber(secondsVal) or 5, 0, 60)
-    clamped = math.floor(clamped * 10 + 0.5) / 10
-    Settings.LoadDelaySeconds = clamped
-    local ratio = math.clamp(clamped / MAX_SLIDER_SECS, 0, 1)
-    SliderFill.Size = UDim2.new(ratio, 0, 1, 0)
-    SliderKnob.Position = UDim2.new(ratio, 0, 0.5, 0)
-    if not fromTextBox then
-        SecBox.Text = tostring(clamped)
-    else
-        SecBox.Text = tostring(clamped)
+    local sliderDragging = false
+    local function updateSliderFromX(absX)
+        local trackPos = track.AbsolutePosition.X
+        local trackWidth = math.max(track.AbsoluteSize.X, 1)
+        local ratio = math.clamp((absX - trackPos) / trackWidth, 0, 1)
+        local secs = math.floor((ratio * MAX_SECS) * 2 + 0.5) / 2
+        applyDelayValue(secs)
     end
-    saveConfig()
+
+    addConnection(track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliderDragging = true
+            updateSliderFromX(input.Position.X)
+        end
+    end))
+
+    addConnection(UserInputService.InputChanged:Connect(function(input)
+        if sliderDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            updateSliderFromX(input.Position.X)
+        end
+    end))
+
+    addConnection(UserInputService.InputEnded:Connect(function(input)
+        if sliderDragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+            sliderDragging = false
+        end
+    end))
+
+    addConnection(secBox.FocusLost:Connect(function()
+        local parsed = tonumber((secBox.Text:gsub("[^%d%.]", "")))
+        if parsed then
+            applyDelayValue(parsed)
+        else
+            secBox.Text = tostring(Settings.LoadDelaySeconds)
+        end
+    end))
+
+    createSectionHeader(SettingsPage, "AUTO START ON LOAD", 4)
+
+    createCheckbox(
+        SettingsPage,
+        "AutoSummonLoadCheck",
+        "Auto-Start Summon On Load",
+        "Turns ON Auto Summon automatically after load delay",
+        Settings.AutoSummonOnLoad,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        5,
+        function(val)
+            Settings.AutoSummonOnLoad = val
+            saveConfig()
+        end
+    )
+
+    createCheckbox(
+        SettingsPage,
+        "AutoOpenLoadCheck",
+        "Auto-Start Crate Open On Load",
+        "Turns ON Auto Open automatically after load delay",
+        Settings.AutoOpenOnLoad,
+        UDim2.new(1, 0, 0, 42),
+        UDim2.new(),
+        6,
+        function(val)
+            Settings.AutoOpenOnLoad = val
+            saveConfig()
+        end
+    )
 end
-
-local sliderDragging = false
-local function updateSliderFromX(absX)
-    local trackPos = SliderTrack.AbsolutePosition.X
-    local trackWidth = math.max(SliderTrack.AbsoluteSize.X, 1)
-    local ratio = math.clamp((absX - trackPos) / trackWidth, 0, 1)
-    local secs = math.floor((ratio * MAX_SLIDER_SECS) * 2 + 0.5) / 2
-    applyDelayValue(secs, false)
-end
-
-addConnection(SliderTrack.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        sliderDragging = true
-        updateSliderFromX(input.Position.X)
-    end
-end))
-
-addConnection(UserInputService.InputChanged:Connect(function(input)
-    if sliderDragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-        updateSliderFromX(input.Position.X)
-    end
-end))
-
-addConnection(UserInputService.InputEnded:Connect(function(input)
-    if sliderDragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-        sliderDragging = false
-    end
-end))
-
-addConnection(SecBox.FocusLost:Connect(function()
-    local parsed = tonumber((SecBox.Text:gsub("[^%d%.]", "")))
-    if parsed then
-        applyDelayValue(parsed, true)
-    else
-        SecBox.Text = tostring(Settings.LoadDelaySeconds)
-    end
-end))
-
-createSectionHeader(SettingsPage, "AUTO START ON LOAD", 4)
-
-createCheckbox(
-    SettingsPage,
-    "AutoSummonLoadCheck",
-    "Auto-Start Summon On Load",
-    "Turns ON Auto Summon automatically after load delay",
-    Settings.AutoSummonOnLoad,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    5,
-    function(val)
-        Settings.AutoSummonOnLoad = val
-        saveConfig()
-    end
-)
-
-createCheckbox(
-    SettingsPage,
-    "AutoOpenLoadCheck",
-    "Auto-Start Crate Open On Load",
-    "Turns ON Auto Open automatically after load delay",
-    Settings.AutoOpenOnLoad,
-    UDim2.new(1, 0, 0, 42),
-    UDim2.new(),
-    6,
-    function(val)
-        Settings.AutoOpenOnLoad = val
-        saveConfig()
-    end
-)
 
 -- ============================================================================
--- DELAYED INITIALIZATION & DATA SYNC
+-- INITIALIZATION & SYNC LOOPS
 -- ============================================================================
 local function hookSummonGuiAutoSell()
     task.spawn(function()
-        local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
-        local sg = pg and pg:WaitForChild("SummonGui", 10)
-        local sum = sg and sg:WaitForChild("Summon", 10)
-        local asFrame = sum and sum:WaitForChild("AutoSell", 10)
-        if asFrame and UI.Running then
-            buildAutoSellUI()
-            for _, child in ipairs(asFrame:GetChildren()) do
-                local rId = child:GetAttribute("AutoSell")
-                local cb = child:FindFirstChild("CheckBox")
-                local chk = cb and cb:FindFirstChild("Check")
-                if type(rId) == "string" and chk then
-                    addConnection(chk:GetPropertyChangedSignal("Visible"):Connect(function()
-                        local pd = resolvePlayerData()
-                        if pd then
-                            pd.AutoSell = pd.AutoSell or {}
-                            pd.AutoSell[rId] = chk.Visible or nil
-                        end
-                        paintAutoSellChip(rId, chk.Visible == true)
-                    end))
+        pcall(function()
+            local pg = LocalPlayer:WaitForChild("PlayerGui", 10)
+            local sg = pg and pg:WaitForChild("SummonGui", 10)
+            local sum = sg and sg:WaitForChild("Summon", 10)
+            local asFrame = sum and sum:WaitForChild("AutoSell", 10)
+            if asFrame and UI.Running then
+                buildAutoSellUI()
+                for _, child in ipairs(asFrame:GetChildren()) do
+                    local rId = child:GetAttribute("AutoSell")
+                    local cb = child:FindFirstChild("CheckBox")
+                    local chk = cb and cb:FindFirstChild("Check")
+                    if type(rId) == "string" and chk then
+                        addConnection(chk:GetPropertyChangedSignal("Visible"):Connect(function()
+                            local pd = resolvePlayerData()
+                            if pd then
+                                pd.AutoSell = pd.AutoSell or {}
+                                pd.AutoSell[rId] = chk.Visible or nil
+                            end
+                            paintAutoSellChip(rId, chk.Visible == true)
+                        end))
+                    end
                 end
             end
-        end
+        end)
     end)
 end
 
 task.spawn(function()
-    if Settings.LoadDelayEnabled and Settings.LoadDelaySeconds > 0 then
-        local finishAt = os.clock() + Settings.LoadDelaySeconds
-        while UI.Running and os.clock() < finishAt do
-            local left = math.max(0, finishAt - os.clock())
-            local msg = string.format("STATUS: LOADING IN %.1fs...", left)
-            SummonStatusText.Text = msg
-            CrateStatusText.Text = msg
-            task.wait(0.1)
+    pcall(function()
+        if Settings.LoadDelayEnabled and Settings.LoadDelaySeconds > 0 then
+            local finishAt = os.clock() + Settings.LoadDelaySeconds
+            while UI.Running and os.clock() < finishAt do
+                local left = math.max(0, finishAt - os.clock())
+                local msg = string.format("STATUS: LOADING IN %.1fs...", left)
+                Refs.SummonStatusText.Text = msg
+                Refs.CrateStatusText.Text = msg
+                task.wait(0.1)
+            end
         end
-    end
 
-    if not UI.Running then
-        return
-    end
+        if not UI.Running then
+            return
+        end
 
-    Shared = ReplicatedStorage:WaitForChild("Shared", 15)
-    ConfigFolder = Shared and Shared:WaitForChild("Config", 15)
+        S.Shared = ReplicatedStorage:WaitForChild("Shared", 15)
+        S.ConfigFolder = S.Shared and S.Shared:WaitForChild("Config", 15)
 
-    Banners = ConfigFolder and safeRequire(ConfigFolder:WaitForChild("Banners", 10))
-    Units = ConfigFolder and safeRequire(ConfigFolder:WaitForChild("Units", 10))
-    Items = ConfigFolder and safeRequire(ConfigFolder:WaitForChild("Items", 10))
-    Rarities = ConfigFolder and safeRequire(ConfigFolder:WaitForChild("Rarities", 10))
+        if S.ConfigFolder then
+            S.Rarities = safeRequire(S.ConfigFolder:WaitForChild("Rarities", 10))
+            S.Items = safeRequire(S.ConfigFolder:WaitForChild("Items", 10))
+            S.Units = loadUnitsSafe(S.ConfigFolder:WaitForChild("Units", 10))
+            S.Banners = safeRequire(S.ConfigFolder:WaitForChild("Banners", 10))
+        end
 
-    Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
-    SummonRemote = getRemote("Summon")
-    OpenCrateRemote = getRemote("OpenCrate")
-    SetAutoSellRemote = getRemote("SetAutoSell")
-    GetDataRemote = getRemote("GetData")
-    DataUpdateRemote = getRemote("DataUpdate")
-    RejoinOfferRemote = getRemote("RejoinOffer")
-    RejoinMatchRemote = getRemote("RejoinMatch")
+        S.Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
 
-    BANNER_ID = (Banners and Banners.Default) or "Standard"
-    MULTI_COUNT = (Banners and Banners.List and Banners.List[BANNER_ID] and Banners.List[BANNER_ID].Multi) or 10
-    COST_ITEM = (Banners and Banners.List and Banners.List[BANNER_ID] and Banners.List[BANNER_ID].Cost and Banners.List[BANNER_ID].Cost.Item) or "Coins"
+        S.BannerId = (S.Banners and S.Banners.Default) or "Standard"
+        S.MultiCount = (S.Banners and S.Banners.List and S.Banners.List[S.BannerId] and S.Banners.List[S.BannerId].Multi) or 10
+        S.CostItem = (S.Banners and S.Banners.List and S.Banners.List[S.BannerId] and S.Banners.List[S.BannerId].Cost and S.Banners.List[S.BannerId].Cost.Item) or "Coins"
 
-    syncBannerOverrides()
-    addConnection(ReplicatedStorage:GetAttributeChangedSignal("BannerOverrides"):Connect(syncBannerOverrides))
-    addConnection(LocalPlayer:GetAttributeChangedSignal(COST_ITEM):Connect(updateSummonDisplay))
-    addConnection(LocalPlayer:GetAttributeChangedSignal("FreeSummons"):Connect(updateSummonDisplay))
+        syncBannerOverrides()
+        addConnection(ReplicatedStorage:GetAttributeChangedSignal("BannerOverrides"):Connect(syncBannerOverrides))
+        addConnection(LocalPlayer:GetAttributeChangedSignal(S.CostItem):Connect(updateSummonDisplay))
+        addConnection(LocalPlayer:GetAttributeChangedSignal("FreeSummons"):Connect(updateSummonDisplay))
 
-    if DataUpdateRemote then
-        addConnection(DataUpdateRemote.OnClientEvent:Connect(function(section, key, value)
-            if not UI.Running or type(section) ~= "string" then
-                return
-            end
-            local pd = resolvePlayerData() or CachedPlayerData
-            if not pd then
-                CachedPlayerData = {}
-                pd = CachedPlayerData
-            end
-            if key == nil then
-                pd[section] = value
-            else
-                if type(pd[section]) ~= "table" then
-                    pd[section] = {}
+        local du = getRemote("DataUpdate")
+        if du then
+            addConnection(du.OnClientEvent:Connect(function(section, key, value)
+                if not UI.Running or type(section) ~= "string" then
+                    return
                 end
-                pd[section][key] = value
-            end
-
-            if section == "Items" then
-                refreshCrateCards()
-                updateSummonDisplay()
-            elseif section == "AutoSell" then
-                refreshAutoSellChips()
-            end
-        end))
-    end
-
-    if RejoinOfferRemote then
-        addConnection(RejoinOfferRemote.OnClientEvent:Connect(function(offer)
-            if not UI.Running or not Settings.AutoAcceptRejoin then
-                return
-            end
-            if type(offer) == "table" then
-                local rj = RejoinMatchRemote or getRemote("RejoinMatch")
-                if rj then
-                    task.delay(0.6, function()
-                        if UI.Running and Settings.AutoAcceptRejoin then
-                            QueueStatusText.Text = "STATUS: ACCEPTING REJOIN..."
-                            pcall(rj.InvokeServer, rj, true)
-                        end
-                    end)
+                local pd = resolvePlayerData() or S.CachedPlayerData
+                if not pd then
+                    S.CachedPlayerData = {}
+                    pd = S.CachedPlayerData
                 end
-            end
-        end))
-    end
+                if key == nil then
+                    pd[section] = value
+                else
+                    if type(pd[section]) ~= "table" then
+                        pd[section] = {}
+                    end
+                    pd[section][key] = value
+                end
 
-    local waitStart = os.clock()
-    while UI.Running and not LocalPlayer:GetAttribute("DataLoaded") and (os.clock() - waitStart) < 20 do
-        SummonStatusText.Text = "STATUS: WAITING FOR DATA..."
-        CrateStatusText.Text = "STATUS: WAITING FOR DATA..."
-        task.wait(0.2)
-    end
-    if not UI.Running then
-        return
-    end
+                if section == "Items" then
+                    refreshCrateCards()
+                    updateSummonDisplay()
+                elseif section == "AutoSell" then
+                    refreshAutoSellChips()
+                end
+            end))
+        end
 
-    LoadReady = true
-    fetchDataIfNeeded()
-    buildAutoSellUI()
-    hookSummonGuiAutoSell()
-    refreshCrateCards()
-    refreshAutoSellChips()
-    updateSummonDisplay()
+        local ro = getRemote("RejoinOffer")
+        if ro then
+            addConnection(ro.OnClientEvent:Connect(function(offer)
+                if not UI.Running or not Settings.AutoAcceptRejoin then
+                    return
+                end
+                if type(offer) == "table" then
+                    local rj = getRemote("RejoinMatch")
+                    if rj then
+                        task.delay(0.6, function()
+                            if UI.Running and Settings.AutoAcceptRejoin then
+                                Refs.QueueStatusText.Text = "STATUS: ACCEPTING REJOIN..."
+                                pcall(rj.InvokeServer, rj, true)
+                            end
+                        end)
+                    end
+                end
+            end))
+        end
 
-    SummonStatusText.Text = Banners and "STATUS: READY" or "STATUS: BANNER CONFIG ERR"
-    CrateStatusText.Text = selectedCrateId and "STATUS: READY" or "STATUS: SELECT A CRATE"
+        local waitStart = os.clock()
+        while UI.Running and not LocalPlayer:GetAttribute("DataLoaded") and (os.clock() - waitStart) < 20 do
+            Refs.SummonStatusText.Text = "STATUS: WAITING FOR DATA..."
+            Refs.CrateStatusText.Text = "STATUS: WAITING FOR DATA..."
+            task.wait(0.2)
+        end
+        if not UI.Running then
+            return
+        end
 
-    if Settings.AutoSummonOnLoad then
-        setAutoSummon(true)
-    end
-    if Settings.AutoOpenOnLoad then
-        setAutoOpen(true)
-    end
+        S.LoadReady = true
+        fetchDataIfNeeded()
+        buildAutoSellUI()
+        hookSummonGuiAutoSell()
+        refreshCrateCards()
+        refreshAutoSellChips()
+        updateSummonDisplay()
+
+        local _, testKey = getRotationAndKey()
+        if S.Banners then
+            Refs.SummonStatusText.Text = "STATUS: READY"
+        elseif testKey ~= "" then
+            Refs.SummonStatusText.Text = "STATUS: READY (FALLBACK)"
+        else
+            Refs.SummonStatusText.Text = "STATUS: BANNER CONFIG ERR"
+        end
+        Refs.CrateStatusText.Text = S.SelectedCrateId and "STATUS: READY" or "STATUS: SELECT A CRATE"
+
+        if Settings.AutoSummonOnLoad or S.AutoSummonEnabled then
+            setAutoSummon(true)
+        end
+        if Settings.AutoOpenOnLoad or S.AutoOpenEnabled then
+            setAutoOpen(true)
+        end
+        if Settings.AutoJoin then
+            S.QueueSeq = S.QueueSeq + 1
+            task.spawn(runQueueWorker, S.QueueSeq)
+        end
+    end)
 end)
 
 -- Periodic Light Sync
 task.spawn(function()
     while UI.Running do
         task.wait(1.5)
-        if not UI.Running or not LoadReady then
-            continue
+        if UI.Running and S.LoadReady then
+            pcall(function()
+                if not S.CachedPlayerData then
+                    fetchDataIfNeeded()
+                end
+                refreshCrateCards()
+                refreshAutoSellChips()
+                updateSummonDisplay()
+            end)
         end
-        pcall(function()
-            if not CachedPlayerData then
-                fetchDataIfNeeded()
-            end
-            refreshCrateCards()
-            refreshAutoSellChips()
-            updateSummonDisplay()
-        end)
-    end
-end)
-
--- Auto Summon Loop
-task.spawn(function()
-    while UI.Running do
-        if not LoadReady or not autoSummonEnabled then
-            task.wait(0.1)
-            continue
-        end
-
-        local loopOk, loopErr = pcall(function()
-            updateSummonDisplay()
-
-            local allowed, serverType = canRunLobbyAction()
-            if not allowed then
-                SummonStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
-                task.wait(0.5)
-                return
-            end
-
-            if not LocalPlayer:GetAttribute("DataLoaded") then
-                SummonStatusText.Text = "STATUS: WAITING FOR DATA"
-                task.wait(0.25)
-                return
-            end
-
-            if not use10x and not use1x then
-                SummonStatusText.Text = "STATUS: CHECK 10X OR 1X"
-                task.wait(0.2)
-                return
-            end
-
-            local coins = getCoins()
-            local freeCount = getFreeSummons()
-            local price10 = getPrice(MULTI_COUNT)
-            local price1 = getPrice(1)
-
-            local chosenCount = nil
-            if use10x and coins >= price10 then
-                chosenCount = MULTI_COUNT
-            elseif use1x and (freeCount > 0 or coins >= price1) then
-                chosenCount = 1
-            end
-
-            if not chosenCount then
-                SummonStatusText.Text = string.format("STATUS: WAITING COINS (%s)", formatNumber(coins))
-                task.wait(0.2)
-                return
-            end
-
-            if isSummonBusy then
-                task.wait(0.05)
-                return
-            end
-
-            isSummonBusy = true
-            local success, errMsg = performSummon(chosenCount)
-            isSummonBusy = false
-
-            if success then
-                task.wait(0.05)
-            else
-                if errMsg == "Too many requests" or errMsg == "Server is busy" then
-                    task.wait(0.4)
-                else
-                    task.wait(0.25)
-                end
-            end
-        end)
-
-        if not loopOk then
-            isSummonBusy = false
-            SummonStatusText.Text = "RECOVERED: " .. tostring(loopErr)
-            task.wait(0.3)
-        end
-    end
-end)
-
--- Auto Open Crates Loop
-task.spawn(function()
-    while UI.Running do
-        if not LoadReady or not autoOpenEnabled then
-            task.wait(0.1)
-            continue
-        end
-
-        local loopOk, loopErr = pcall(function()
-            local allowed, serverType = canRunLobbyAction()
-            if not allowed then
-                CrateStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
-                task.wait(0.5)
-                return
-            end
-
-            if not LocalPlayer:GetAttribute("DataLoaded") then
-                CrateStatusText.Text = "STATUS: WAITING FOR DATA"
-                task.wait(0.25)
-                return
-            end
-
-            if not selectedCrateId then
-                CrateStatusText.Text = "STATUS: SELECT A CRATE"
-                task.wait(0.25)
-                return
-            end
-
-            if not crateUse10x and not crateUse1x then
-                CrateStatusText.Text = "STATUS: CHECK 10X OR 1X"
-                task.wait(0.2)
-                return
-            end
-
-            local count = getItemCount(selectedCrateId)
-            local card = CrateCards[selectedCrateId]
-            local multi = (card and card.Def and card.Def.Multi) or 10
-
-            local chosenAmount = nil
-            if crateUse10x and count >= multi then
-                chosenAmount = multi
-            elseif crateUse1x and count >= 1 then
-                chosenAmount = 1
-            end
-
-            if not chosenAmount then
-                CrateStatusText.Text = string.format("STATUS: WAITING CRATES (%s)", formatNumber(count))
-                task.wait(0.25)
-                return
-            end
-
-            if isCrateBusy then
-                task.wait(0.05)
-                return
-            end
-
-            isCrateBusy = true
-            local success, errMsg = performOpenCrate(selectedCrateId, chosenAmount)
-            isCrateBusy = false
-
-            if success then
-                task.wait(0.05)
-            else
-                if errMsg == "Too many requests" or errMsg == "Server is busy" then
-                    task.wait(0.5)
-                else
-                    task.wait(0.3)
-                end
-            end
-        end)
-
-        if not loopOk then
-            isCrateBusy = false
-            CrateStatusText.Text = "RECOVERED: " .. tostring(loopErr)
-            task.wait(0.3)
-        end
-    end
-end)
-
--- Lobby Elevator Queue Loop (uses Map Checkmarks)
-task.spawn(function()
-    while UI.Running do
-        if not LoadReady or not Settings.AutoJoin then
-            task.wait(0.4)
-            continue
-        end
-
-        pcall(function()
-            local allowed, serverType = canRunLobbyAction()
-            if not allowed then
-                QueueStatusText.Text = "STATUS: LOBBY ONLY (" .. tostring(serverType) .. ")"
-                task.wait(1.0)
-                return
-            end
-
-            local anyChecked = Settings.SelectedMaps.Any == true
-            local hasMap = anyChecked
-            if not hasMap then
-                for _, mVal in pairs(Settings.SelectedMaps) do
-                    if mVal == true then
-                        hasMap = true
-                        break
-                    end
-                end
-            end
-            if not hasMap then
-                QueueStatusText.Text = "STATUS: CHECK AT LEAST 1 MAP"
-                return
-            end
-
-            local char = LocalPlayer.Character
-            local hrp = char and char:FindFirstChild("HumanoidRootPart")
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if not (hrp and hrp.Parent and hum and hum.Health > 0) then
-                QueueStatusText.Text = "STATUS: WAITING CHARACTER"
-                return
-            end
-
-            local myIdStr = tostring(LocalPlayer.UserId)
-            local elevators = workspace:FindFirstChild("Elevators")
-            local currentElevator = nil
-            local currentPlayers = {}
-
-            if elevators then
-                for _, elev in ipairs(elevators:GetChildren()) do
-                    local pAttr = tostring(elev:GetAttribute("Players") or "")
-                    if pAttr ~= "" then
-                        local ids = string.split(pAttr, ",")
-                        if table.find(ids, myIdStr) then
-                            currentElevator = elev
-                            currentPlayers = ids
-                            break
-                        end
-                    end
-                end
-            end
-
-            if currentElevator then
-                local elevStatus = currentElevator:GetAttribute("Status")
-                local mapId = tostring(currentElevator:GetAttribute("MapId") or "Map")
-                if elevStatus == "Teleporting" then
-                    QueueStatusText.Text = "STATUS: TELEPORTING TO " .. string.upper(mapId)
-                    return
-                end
-
-                local isHost = (currentPlayers[1] == myIdStr)
-                if isHost then
-                    if Settings.FriendsOnly and currentElevator:GetAttribute("FriendsOnly") ~= true then
-                        local fRemote = getRemote("ElevatorFriends")
-                        if fRemote then fRemote:FireServer(true) end
-                    end
-                    if Settings.AutoStartAlone and #currentPlayers == 1 then
-                        local sRemote = getRemote("ElevatorStart")
-                        if sRemote then
-                            QueueStatusText.Text = "STATUS: STARTING (" .. mapId .. ")"
-                            sRemote:FireServer()
-                            return
-                        end
-                    end
-                end
-
-                QueueStatusText.Text = string.format("STATUS: IN ELEVATOR %s (%ds)", mapId, tonumber(currentElevator:GetAttribute("Timer")) or 0)
-                return
-            end
-
-            if Settings.SelectedMaps.london == true then
-                local invPad = workspace:FindFirstChild("InvasionPad")
-                local padPart = invPad and (invPad:IsA("BasePart") and invPad or invPad:FindFirstChildWhichIsA("BasePart", true))
-                if padPart then
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                    hrp.AssemblyAngularVelocity = Vector3.zero
-                    hrp.CFrame = padPart.CFrame + Vector3.new(0, 3.5, 0)
-                    QueueStatusText.Text = "STATUS: ENTERING INVASION PAD"
-                    return
-                end
-            end
-
-            if elevators then
-                local chosenElev = nil
-                local bestScore = -1
-                for _, elev in ipairs(elevators:GetChildren()) do
-                    local mId = tostring(elev:GetAttribute("MapId") or "")
-                    local elevStatus = elev:GetAttribute("Status")
-                    local pAttr = tostring(elev:GetAttribute("Players") or "")
-                    local count = (pAttr == "") and 0 or #string.split(pAttr, ",")
-                    local maxP = tonumber(elev:GetAttribute("MaxPlayers")) or 4
-                    if elevStatus ~= "Teleporting" and count < maxP then
-                        if anyChecked or Settings.SelectedMaps[mId] == true then
-                            local score = (count == 0) and 100 or (10 - count)
-                            if score > bestScore then
-                                bestScore = score
-                                chosenElev = elev
-                            end
-                        end
-                    end
-                end
-
-                if chosenElev then
-                    local zone = chosenElev:FindFirstChild("Zone") or chosenElev.PrimaryPart or chosenElev:FindFirstChildWhichIsA("BasePart", true)
-                    if zone and zone:IsA("BasePart") then
-                        hrp.AssemblyLinearVelocity = Vector3.zero
-                        hrp.AssemblyAngularVelocity = Vector3.zero
-                        hrp.CFrame = zone.CFrame + Vector3.new(0, 3.2, 0)
-                        QueueStatusText.Text = "STATUS: JOINED " .. tostring(chosenElev:GetAttribute("MapId") or chosenElev.Name)
-                        return
-                    end
-                end
-            end
-
-            QueueStatusText.Text = "STATUS: SEARCHING ELEVATOR..."
-        end)
-
-        task.wait(1.5)
     end
 end)
 
@@ -2613,23 +2731,25 @@ end)
 addConnection(UnloadButton.MouseEnter:Connect(function()
     tween(UnloadButton, { BackgroundColor3 = Palette.Accent2 }, 0.12)
 end))
-
 addConnection(UnloadButton.MouseLeave:Connect(function()
     tween(UnloadButton, { BackgroundColor3 = Palette.Accent }, 0.12)
 end))
 
 function UI:Destroy()
     self.Running = false
-    autoSummonEnabled = false
-    autoOpenEnabled = false
+    S.AutoSummonEnabled = false
+    S.AutoOpenEnabled = false
+    S.AutoSummonSeq = S.AutoSummonSeq + 1
+    S.AutoOpenSeq = S.AutoOpenSeq + 1
+    S.QueueSeq = S.QueueSeq + 1
     for _, conn in ipairs(self.Connections) do
         if conn and conn.Connected then
             conn:Disconnect()
         end
     end
     table.clear(self.Connections)
-    if ScreenGui and ScreenGui.Parent then
-        ScreenGui:Destroy()
+    if Refs.ScreenGui and Refs.ScreenGui.Parent then
+        Refs.ScreenGui:Destroy()
     end
     if ENV.SummonUI == self then
         ENV.SummonUI = nil
