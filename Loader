@@ -1,0 +1,235 @@
+
+-- ============================================================================
+-- TOILET MASTERS // UNIVERSAL LOADER + QUEUE ON TELEPORT
+-- Lobby PlaceId: 78656041389908 | Ingame PlaceId: 122641398677144 | AFK: 134628738712809
+-- ============================================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+-- Wait 5 seconds till load
+task.wait(5)
+
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local myLoaderSeq = (ENV.__TM_LOADER_SEQ or 0) + 1
+ENV.__TM_LOADER_SEQ = myLoaderSeq
+
+local function isSuperseded()
+    return ENV.__TM_LOADER_SEQ ~= myLoaderSeq
+end
+
+-- Update REPO_BASE if you use a new repository name
+local REPO_BASE   = "https://raw.githubusercontent.com/sergohappwils/Toreto/refs/heads/main/"
+local LOADER_URL  = REPO_BASE .. "Loader"
+local LOBBY_URL   = REPO_BASE .. "Lobby"
+local INGAME_URL  = REPO_BASE .. "Ingame"
+local INGAME_ALT  = REPO_BASE .. "InGame"
+
+local FOLDER       = "ToiletMasters_Hub"
+local CACHE_DIR    = FOLDER .. "/cache"
+local LOADER_CACHE = CACHE_DIR .. "/loader_cache.luau"
+local LOBBY_CACHE  = CACHE_DIR .. "/lobby_cache.luau"
+local INGAME_CACHE = CACHE_DIR .. "/ingame_cache.luau"
+
+pcall(function()
+    if makefolder and isfolder then
+        if not isfolder(FOLDER) then makefolder(FOLDER) end
+        if not isfolder(CACHE_DIR) then makefolder(CACHE_DIR) end
+    end
+end)
+
+local function armTeleportQueue()
+    if ENV.__TM_TP_ARMED == true then
+        return
+    end
+
+    local qFunc = queue_on_teleport
+        or queueonteleport
+        or (syn and syn.queue_on_teleport)
+        or (fluxus and fluxus.queue_on_teleport)
+        or (delta and delta.queue_on_teleport)
+        or (ENV and (ENV.queue_on_teleport or ENV.queueonteleport))
+
+    if not qFunc then
+        return
+    end
+
+    local payload = string.format([[
+        local E = (type(getgenv) == "function" and getgenv()) or _G
+        local now = os.clock()
+        if E.__TM_TP_LOCK and (now - E.__TM_TP_LOCK) < 4 then return end
+        E.__TM_TP_LOCK = now
+        E.__TM_TP_ARMED = nil
+        if not game:IsLoaded() then game.Loaded:Wait() end
+        local ok, src = pcall(function()
+            return game:HttpGet(%q .. "?t=" .. tostring(os.time()))
+        end)
+        if ok and type(src) == "string" and #src > 60 and not src:match("^404:") then
+            if writefile then pcall(writefile, %q, src) end
+            local fn = loadstring(src)
+            if fn then task.spawn(fn) return end
+        end
+        if isfile and readfile and isfile(%q) then
+            local fn = loadstring(readfile(%q))
+            if fn then task.spawn(fn) end
+        end
+    ]], LOADER_URL, LOADER_CACHE, LOADER_CACHE, LOADER_CACHE)
+
+    if pcall(qFunc, payload) then
+        ENV.__TM_TP_ARMED = true
+    end
+end
+
+armTeleportQueue()
+
+if not ENV.__TM_ONTP_HOOKED then
+    ENV.__TM_ONTP_HOOKED = true
+    LocalPlayer.OnTeleport:Connect(function(tpState)
+        if tpState == Enum.TeleportState.Started or tpState == Enum.TeleportState.InProgress then
+            armTeleportQueue()
+        end
+    end)
+end
+
+local function detectPlaceType()
+    local LOBBY_PLACE_ID = 78656041389908
+    local GAME_PLACE_ID  = 122641398677144
+    local AFK_PLACE_ID   = 134628738712809
+
+    if game.PlaceId == LOBBY_PLACE_ID then
+        return "LOBBY"
+    elseif game.PlaceId == GAME_PLACE_ID then
+        return "INGAME"
+    elseif game.PlaceId == AFK_PLACE_ID then
+        return "AFK"
+    end
+
+    local deadline = os.clock() + 12
+    while os.clock() < deadline do
+        if isSuperseded() then
+            return "CANCELLED"
+        end
+
+        local serverType = ReplicatedStorage:GetAttribute("ServerType")
+        if serverType == "Lobby" then
+            return "LOBBY"
+        elseif serverType == "Game" then
+            return "INGAME"
+        elseif serverType == "Afk" then
+            return "AFK"
+        end
+
+        if ReplicatedStorage:FindFirstChild("MatchState") then
+            return "INGAME"
+        end
+
+        if workspace:FindFirstChild("Elevators") then
+            return "LOBBY"
+        end
+
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pg and pg:FindFirstChild("SummonGui") then
+            return "LOBBY"
+        end
+
+        task.wait(0.25)
+    end
+
+    return "UNKNOWN"
+end
+
+local function fetchUrl(url)
+    local ok, res = pcall(function()
+        return game:HttpGet(url .. "?t=" .. tostring(os.time()))
+    end)
+    if ok and type(res) == "string" and #res > 100 and not res:match("^404:") then
+        return res
+    end
+    return nil
+end
+
+local function fetchAndExecute(urls, cachePath, label)
+    local src = nil
+    for _ = 1, 3 do
+        if isSuperseded() then
+            return false
+        end
+        for _, url in ipairs(urls) do
+            src = fetchUrl(url)
+            if src then
+                pcall(function()
+                    if writefile then writefile(cachePath, src) end
+                end)
+                break
+            end
+        end
+        if src then
+            break
+        end
+        task.wait(0.8)
+    end
+
+    if isSuperseded() then
+        return false
+    end
+
+    if not src then
+        pcall(function()
+            if isfile and readfile and isfile(cachePath) then
+                local cached = readfile(cachePath)
+                if type(cached) == "string" and #cached > 100 then
+                    src = cached
+                    warn("[TM Loader] GitHub unreachable, loaded cached " .. label)
+                end
+            end
+        end)
+    end
+
+    if not src then
+        warn("[TM Loader] Failed to load " .. label)
+        return false
+    end
+
+    local fn, err = loadstring(src)
+    if not fn then
+        warn("[TM Loader] Syntax error in " .. label .. ": " .. tostring(err))
+        return false
+    end
+
+    if isSuperseded() then
+        return false
+    end
+
+    ENV.__TM_FROM_LOADER = true
+    print("[TM Loader] Launching " .. label .. "...")
+    task.spawn(fn)
+    return true
+end
+
+local placeType = detectPlaceType()
+if isSuperseded() or placeType == "CANCELLED" then
+    return
+end
+
+if placeType == "LOBBY" then
+    if ENV.ToiletMastersMacroHub and type(ENV.ToiletMastersMacroHub.Unload) == "function" then
+        pcall(function() ENV.ToiletMastersMacroHub:Unload() end)
+    end
+    fetchAndExecute({ LOBBY_URL }, LOBBY_CACHE, "Lobby")
+elseif placeType == "INGAME" then
+    if ENV.SummonUI and type(ENV.SummonUI.Destroy) == "function" then
+        pcall(function() ENV.SummonUI:Destroy() end)
+    end
+    if ENV.ToiletMastersLobbyHub and type(ENV.ToiletMastersLobbyHub.Unload) == "function" then
+        pcall(function() ENV.ToiletMastersLobbyHub:Unload() end)
+    end
+    fetchAndExecute({ INGAME_URL, INGAME_ALT }, INGAME_CACHE, "Ingame")
+else
+    print("[TM Loader] Non-lobby/match place detected (" .. tostring(placeType) .. "); standing by.")
+end
