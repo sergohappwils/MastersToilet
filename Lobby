@@ -56,7 +56,6 @@ local CONFIG_PATH = CONFIG_DIR .. "/config.json"
 local DefaultConfig = {
     LoadDelayEnabled = true,
     LoadDelaySeconds = 5,
-    AutoSummonOnLoad = false,
     AutoOpenOnLoad = false,
     AutoJoin = false,
     FriendsOnly = false,
@@ -75,7 +74,6 @@ local DefaultConfig = {
 local Settings = {
     LoadDelayEnabled = DefaultConfig.LoadDelayEnabled,
     LoadDelaySeconds = DefaultConfig.LoadDelaySeconds,
-    AutoSummonOnLoad = DefaultConfig.AutoSummonOnLoad,
     AutoOpenOnLoad = DefaultConfig.AutoOpenOnLoad,
     AutoJoin = DefaultConfig.AutoJoin,
     FriendsOnly = DefaultConfig.FriendsOnly,
@@ -2521,28 +2519,13 @@ do
 
     createCheckbox(
         SettingsPage,
-        "AutoSummonLoadCheck",
-        "Auto-Start Summon On Load",
-        "Turns ON Auto Summon automatically after load delay",
-        Settings.AutoSummonOnLoad,
-        UDim2.new(1, 0, 0, 42),
-        UDim2.new(),
-        5,
-        function(val)
-            Settings.AutoSummonOnLoad = val
-            saveConfig()
-        end
-    )
-
-    createCheckbox(
-        SettingsPage,
         "AutoOpenLoadCheck",
         "Auto-Start Crate Open On Load",
         "Turns ON Auto Open automatically after load delay",
         Settings.AutoOpenOnLoad,
         UDim2.new(1, 0, 0, 42),
         UDim2.new(),
-        6,
+        5,
         function(val)
             Settings.AutoOpenOnLoad = val
             saveConfig()
@@ -2697,7 +2680,7 @@ task.spawn(function()
         end
         Refs.CrateStatusText.Text = S.SelectedCrateId and "STATUS: READY" or "STATUS: SELECT A CRATE"
 
-        if Settings.AutoSummonOnLoad or S.AutoSummonEnabled then
+        if S.AutoSummonEnabled then
             setAutoSummon(true)
         end
         if Settings.AutoOpenOnLoad or S.AutoOpenEnabled then
